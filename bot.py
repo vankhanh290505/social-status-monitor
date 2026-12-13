@@ -194,6 +194,8 @@ class Monitor:
         for row in self.db.execute("SELECT url FROM post_links WHERE delete_key=''").fetchall():
             self.db.execute('UPDATE post_links SET delete_key=? WHERE url=?',(uuid.uuid4().hex,row['url']))
         self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS post_links_delete_key ON post_links(delete_key)')
+        if 'initial_reported' not in {row[1] for row in self.db.execute('PRAGMA table_info(post_links)')}:
+            self.db.execute('ALTER TABLE post_links ADD COLUMN initial_reported INTEGER NOT NULL DEFAULT 0')
         bound=self.db.execute("SELECT value FROM settings WHERE key='telegram_owner'").fetchone()
         if owner and bound and bound[0]!=owner:
             self.db.close()
@@ -326,15 +328,21 @@ class Monitor:
         row=self.db.execute('SELECT * FROM post_links WHERE url=?',(url,)).fetchone()
         if not row: return
         now=time.time(); old=row['status']; candidate=row['candidate']; streak=row['streak']; new=old
-        if result=='UNKNOWN': candidate=''; streak=0
+        initial_reported=row['initial_reported']
+        if result=='UNKNOWN':
+            candidate=''; streak=0
+            if old=='UNKNOWN' and not initial_reported:
+                self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,'UNKNOWN','UNKNOWN',reason,now,row['note'],row['deal_owner'],row['remarks']))
+                initial_reported=1
         elif result==old: candidate=''; streak=0
         else:
             streak=streak+1 if candidate==result else 1; candidate=result
             if streak>=2:
                 new=result; candidate=''; streak=0
-                if old!='UNKNOWN': self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,old,new,reason,now,row['note'],row['deal_owner'],row['remarks']))
+                self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,old,new,reason,now,row['note'],row['deal_owner'],row['remarks']))
+                initial_reported=1
         delay= self.interval() if not candidate else max(15,min(self.interval(),60))
-        self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,url)); self.db.commit()
+        self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=?,initial_reported=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,initial_reported,url)); self.db.commit()
     async def cycle(self,force=False):
         async with self.check_lock:
             rows=self.db.execute('SELECT * FROM post_links '+('' if force else 'WHERE due<=? ')+'ORDER BY due',() if force else (time.time(),)).fetchall()
@@ -360,7 +368,9 @@ class Monitor:
             try:
                 if self.owner:
                     for r in self.db.execute('SELECT * FROM post_events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
-                        await self.send(self.owner,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {LABELS[r["old"]]} → {LABELS[r["new"]]}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}')
+                        heading='🔍 KẾT QUẢ KIỂM TRA BÀI VIẾT' if r['old']=='UNKNOWN' else '🔔 BÀI VIẾT ĐỔI TRẠNG THÁI'
+                        status=LABELS[r['new']] if r['old']=='UNKNOWN' else f'{LABELS[r["old"]]} → {LABELS[r["new"]]}'
+                        await self.send(self.owner,f'{heading}\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {status}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}')
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
             await asyncio.sleep(3)
@@ -441,7 +451,7 @@ class Monitor:
         self.wake.set()
         heading='✅ ĐÃ THÊM POST THÀNH CÔNG\n━━━━━━━━━━━━━━━━━━'
         for platform,url in added:
-            msg=f'{heading}\n🔗 Link: {url}\n🌐 Nền tảng: {platform}\n👤 Tên: {name}\n🤝 Kèo của: {deal_owner or "Không có"}\n📝 Ghi chú: {remarks or "Không có"}\n📊 Trạng thái: ⚪ CHỜ KIỂM TRA\n⏰ Time: {stamp()} (lúc thêm)\n🔔 Đã thêm vào danh sách theo dõi.'
+            msg=f'{heading}\n🔗 Link: {url}\n🌐 Nền tảng: {platform}\n👤 Tên: {name}\n🤝 Kèo của: {deal_owner or "Không có"}\n📝 Ghi chú: {remarks or "Không có"}\n📊 Trạng thái: ⚪ CHỜ KIỂM TRA\n⏰ Time: {stamp()} (lúc thêm)\n🔔 Đã thêm vào danh sách theo dõi. Bot sẽ gửi kết quả kiểm tra qua tin nhắn tiếp theo.'
             await self.send(cid,msg,reply_markup=self.back_menu())
     async def handle_callback(self,callback):
         msg=callback.get('message') or {}
