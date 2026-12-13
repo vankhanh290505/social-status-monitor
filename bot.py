@@ -65,6 +65,9 @@ def normalize(raw):
     base='https://'+CANON[platform]
     def token(v): return bool(re.fullmatch(r'[A-Za-z0-9_-]{1,160}',v))
     if platform=='Instagram':
+        if len(parts)==3 and parts[0]=='stories' and re.fullmatch(r'[A-Za-z0-9._]{1,30}',parts[1]) and re.fullmatch(r'[0-9]{1,30}',parts[2]):
+            username=parts[1].lower()
+            return platform,base+'/stories/'+username+'/'+parts[2]+'/', 'story:'+username+':'+parts[2]
         if len(parts)==2 and parts[0] in ('p','reel','reels','tv') and token(parts[1]):
             kind='reel' if parts[0]=='reels' else parts[0]
             return platform,base+'/'+kind+'/'+parts[1]+'/',parts[1]
@@ -145,11 +148,16 @@ def classify(platform, expected, user, final_url, code, body):
     share=bool(original and original[2].startswith('share:'))
     exact=same_post(final_url,expected)
     resolved=bool(share and final and final[0]==platform and not final[2].startswith('share:'))
-    if not exact and not resolved: return 'UNKNOWN','Chuyển hướng không xác định được bài viết'
+    if not exact and not resolved: return 'UNKNOWN','Chuyển hướng không xác định được bài viết/Story đích'
     generic={'facebook','instagram','threads','log in','login','đăng nhập','facebook – log in or sign up','facebook - log in or sign up','instagram photos and videos','threads • instagram'}
     login_title=any(x in head for x in ('log in to','login to','đăng nhập để','log in or sign up','sign in to'))
     if login_title and not public_articles:
         return 'UNKNOWN','Trang phản hồi có tiêu đề yêu cầu đăng nhập; chưa xác minh bài viết'
+    if platform=='Instagram' and original and original[2].startswith('story:'):
+        story_text=re.sub(r'\s+',' ',short_page.replace('’',"'")).strip()
+        story_missing=("this story is unavailable","this story isn't available","this story is no longer available","story unavailable","this story has expired","this story has been deleted","tin này không khả dụng","tin này không còn hiển thị","tin này không hiển thị","tin này đã hết hạn","tin này đã bị xóa")
+        if exact and (code in (404,410) or any(x in story_text for x in story_missing)):
+            return 'UNAVAILABLE','Instagram: Story không còn truy cập được; có thể đã hết hạn, bị gỡ hoặc đổi quyền xem'
     missing=("this page isn't available","this page isn’t available","this content isn't available","this content isn’t available","sorry, this page isn't available","sorry, this page isn’t available","post not found","page not found","this post is unavailable","this post was deleted","this content is no longer available","trang này không khả dụng","nội dung này hiện không có","không tìm thấy bài viết","bài viết không khả dụng")
     if code in (404,410) or any(x in short_page for x in missing):
         return 'UNAVAILABLE',f'Link bài viết không khả dụng (HTTP {code}); không khẳng định đã bị xóa'
@@ -176,6 +184,12 @@ def classify(platform, expected, user, final_url, code, body):
         content=any(isinstance(obj.get(k),str) and obj[k].strip() for k in ('articleBody','text','description','headline','name','contentUrl'))
         if isinstance(typ,list) and any(isinstance(t,str) and t.rsplit('/',1)[-1] in post_types for t in typ) and matched and content: return True
         return any(public_object(obj[k],depth+1) for k in ('@graph','mainEntity','subjectOf','hasPart') if k in obj)
+    if platform=='Instagram' and original and original[2].startswith('story:'):
+        if code==200 and exact and any(public_object(obj) for obj in structured):
+            return 'LIVE','Instagram: dữ liệu nội dung công khai khớp đúng Story'
+        if code==200 and exact and public_articles:
+            return 'LIVE','Instagram: tìm thấy nội dung công khai khớp đúng Story'
+        return 'UNKNOWN','Instagram Story: chưa đủ dữ liệu nội dung công khai; có thể yêu cầu đăng nhập'
     if code==200 and final and not final[2].startswith('share:'):
         if public_articles:
             return 'LIVE','Tìm thấy nội dung article và permalink bài viết khớp'
