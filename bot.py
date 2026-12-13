@@ -205,6 +205,11 @@ class Monitor:
             self.db.execute('ALTER TABLE post_links ADD COLUMN initial_reported INTEGER NOT NULL DEFAULT 0')
         if 'confirmation_message_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(post_links)')}:
             self.db.execute('ALTER TABLE post_links ADD COLUMN confirmation_message_id INTEGER NOT NULL DEFAULT 0')
+        columns={row[1] for row in self.db.execute('PRAGMA table_info(post_links)')}
+        if 'resolved_url' not in columns:
+            self.db.execute("ALTER TABLE post_links ADD COLUMN resolved_url TEXT NOT NULL DEFAULT ''")
+        if 'unknown_streak' not in columns:
+            self.db.execute('ALTER TABLE post_links ADD COLUMN unknown_streak INTEGER NOT NULL DEFAULT 0')
         bound=self.db.execute("SELECT value FROM settings WHERE key='telegram_owner'").fetchone()
         if owner and bound and bound[0]!=owner:
             self.db.close()
@@ -239,6 +244,12 @@ class Monitor:
         return first_message
     async def browser_fetch(self,row):
         platform,url=row['platform'],row['url']
+        # Once a public share link has resolved to a verified post, check that exact post.
+        request_url=row['resolved_url'] or url
+        def remember_target(final):
+            if final and not final[2].startswith('share:') and final[0]==platform:
+                with self.db:
+                    self.db.execute("UPDATE post_links SET resolved_url=? WHERE url=? AND delete_key=? AND resolved_url=''",(final[1],url,row['delete_key']))
         if not self.browser:
             return 'UNKNOWN','Chưa khởi động được Chromium; xem bot.log'
         async with self.browser_lock:
@@ -254,7 +265,7 @@ class Monitor:
                     if response.status==429 and HOSTS.get(urlsplit(response.url).hostname)==platform:
                         throttled=True
                 page.on('response',on_response)
-                response=await page.goto(url,wait_until='domcontentloaded',timeout=20000)
+                response=await page.goto(request_url,wait_until='domcontentloaded',timeout=20000)
                 code=response.status if response else 0
                 if code in (403,429) or throttled:
                     retry=await response.header_value('retry-after') if response else None
@@ -267,7 +278,7 @@ class Monitor:
                         self.cooldown[platform]=time.monotonic()+300
                         return 'UNKNOWN','HTTP 429: tạm ngừng kiểm tra nền tảng'
                     final_url=page.url
-                    original=normalize(url); final=normalize(final_url)
+                    original=normalize(request_url); final=normalize(final_url)
                     if HOSTS.get(urlsplit(final_url).hostname)!=platform:
                         return 'UNKNOWN','Chuyển hướng ngoài nền tảng'
                     if any(x in urlsplit(final_url).path.lower() for x in ('/login','/checkpoint','/challenge','/consent')):
@@ -295,7 +306,7 @@ class Monitor:
                     if any(x in lower for x in ('confirm you are human','verify you are human','security check required','checking your browser','too many requests','temporarily blocked','captcha')):
                         self.cooldown[platform]=time.monotonic()+300
                         return 'UNKNOWN','Trang yêu cầu xác minh; tạm ngừng kiểm tra'
-                    matched=same_post(final_url,url) or bool(original and original[2].startswith('share:') and final and final[0]==platform and not final[2].startswith('share:'))
+                    matched=same_post(final_url,request_url) or bool(original and original[2].startswith('share:') and final and final[0]==platform and not final[2].startswith('share:'))
                     is_video=facebook_video_link(url) or facebook_video_link(final_url)
                     if matched:
                         missing={"this content isn't available right now","this content isn’t available right now","this content isn't available","this content isn’t available","this page isn't available","this page isn’t available","bài viết không khả dụng","nội dung này hiện không có","nội dung này hiện không khả dụng"}
@@ -318,10 +329,13 @@ class Monitor:
                                 loaded=[v for v in data['videos'] if v['ready']>=2 and v['width']>0 and v['height']>0 and not v['error']]
                                 canonical_ok=any(x and same_post(urljoin(final_url,x),final_url) for x in (data['ogUrl'],data['canonical']))
                                 if len(data['videos'])==1 and loaded:
+                                    remember_target(final)
                                     return 'LIVE','Trình duyệt: Reel/Video đích hiển thị và đã tải dữ liệu hình ảnh'
                                 if canonical_ok and (data['ogVideo'] or data['ogType'].startswith('video')) and loaded:
+                                    remember_target(final)
                                     return 'LIVE','Trình duyệt: video đã tải và metadata khớp link'
-                            if any(post_controls(a) for a in data['articles']) or (named_title and post_controls(visible)):
+                            if not is_video and (any(post_controls(a) for a in data['articles']) or (named_title and post_controls(visible))):
+                                remember_target(final)
                                 return 'LIVE','Trình duyệt: thấy bài viết, thời gian đăng và Like/Comment'
                     if not matched:
                         last_reason='Chuyển hướng không khớp bài viết đích'
@@ -374,11 +388,14 @@ class Monitor:
         if not row: return
         now=time.time(); old=row['status']; candidate=row['candidate']; streak=row['streak']; new=old
         initial_reported=row['initial_reported']
+        unknown_streak=row['unknown_streak']+1 if result=='UNKNOWN' else 0
         if result=='UNKNOWN':
             candidate=''; streak=0
             if old=='UNKNOWN' and not initial_reported:
                 self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,'UNKNOWN','UNKNOWN',reason,now,row['note'],row['deal_owner'],row['remarks']))
                 initial_reported=1
+            elif old=='LIVE' and unknown_streak==2:
+                self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,old,'UNKNOWN','Hai lần quét liên tiếp không xác minh được bài viết; chưa đủ căn cứ kết luận DIE. '+reason,now,row['note'],row['deal_owner'],row['remarks']))
         elif result==old: candidate=''; streak=0
         else:
             streak=streak+1 if candidate==result else 1; candidate=result
@@ -388,7 +405,7 @@ class Monitor:
                 self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,old,new,reason,now,row['note'],row['deal_owner'],row['remarks']))
                 initial_reported=1
         delay= self.interval() if not candidate else max(15,min(self.interval(),60))
-        self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=?,initial_reported=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,initial_reported,url)); self.db.commit()
+        self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=?,initial_reported=?,unknown_streak=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,initial_reported,unknown_streak,url)); self.db.commit()
     async def cycle(self,force=False):
         async with self.check_lock:
             rows=self.db.execute('SELECT * FROM post_links '+('' if force else 'WHERE due<=? ')+'ORDER BY CASE WHEN checked=0 THEN 0 ELSE 1 END, due',() if force else (time.time(),)).fetchall()
@@ -418,6 +435,9 @@ class Monitor:
                     for r in self.db.execute('SELECT * FROM post_events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
                         heading='🔍 KẾT QUẢ KIỂM TRA BÀI VIẾT' if r['old']=='UNKNOWN' else '🔔 BÀI VIẾT ĐỔI TRẠNG THÁI'
                         status=LABELS[r['new']] if r['old']=='UNKNOWN' else f'{LABELS[r["old"]]} → {LABELS[r["new"]]}'
+                        if r['old']!='UNKNOWN' and r['new']=='UNKNOWN':
+                            heading='⚠️ KHÔNG CÒN XÁC MINH ĐƯỢC BÀI VIẾT'
+                            status='⚪ CHƯA XÁC ĐỊNH (trạng thái xác nhận gần nhất: '+LABELS[r['old']]+')'
                         message=f'{heading}\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {status}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}'
                         edited=False
                         if r['old']=='UNKNOWN':
@@ -428,7 +448,7 @@ class Monitor:
                                     edited=True
                                 except Exception as exc:
                                     LOG.info('Initial message edit: %s',type(exc).__name__)
-                        if not edited or r['new']!='UNKNOWN':
+                        if not edited:
                             await self.send(self.owner,message)
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
@@ -438,7 +458,7 @@ class Monitor:
             return self.db.execute('SELECT * FROM post_links WHERE platform=? ORDER BY url',(platform,)).fetchall()
         return self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
     def format_post(self,r,i):
-        return f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {LABELS[r["status"]]}\n⏰ Time: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '')
+        return f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái xác nhận gần nhất: {LABELS[r["status"]]}\n⏰ Lần quét mới nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '')
     def listing(self,platform=None):
         rows=self.list_rows(platform)
         if not rows: return 'Chưa có bài viết '+(platform or 'nào')+' trong danh sách.'
