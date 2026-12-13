@@ -79,7 +79,7 @@ def normalize(raw):
         return platform,'https://fb.watch/'+parts[0]+'/', 'share:'+parts[0]
     if parts[0]=='share' and len(parts) in (2,3) and (len(parts)==2 or parts[1] in ('p','r','v')) and token(parts[-1]):
         return platform,base+'/'+path+'/', 'share:'+parts[-1]
-    if len(parts)==2 and parts[0]=='reel' and token(parts[1]):
+    if len(parts)==2 and parts[0] in ('reel','reels') and token(parts[1]):
         return platform,base+'/reel/'+parts[1],parts[1]
     if len(parts)>=2 and parts[-2] in ('posts','videos','permalink','photos') and token(parts[-1]) and all(re.fullmatch(r'[A-Za-z0-9._-]+',x) for x in parts):
         return platform,base+'/'+path,parts[-1]
@@ -94,6 +94,13 @@ def normalize(raw):
         if len(q.get('id',[]))==1 and token(q['id'][0]): params['id']=q['id'][0]
         return platform,base+'/'+path+'?'+urlencode(params),values[0]
     return None
+
+def facebook_video_link(url):
+    n=normalize(url)
+    if not n or n[0]!='Facebook': return False
+    p=urlsplit(n[1]); parts=p.path.strip('/').split('/')
+    return (parts[0] in ('reel','watch','video.php') or 'videos' in parts
+            or parts[:2] in (['share','r'],['share','v']) or p.hostname=='fb.watch')
 
 def same_post(url, expected):
     a,b=normalize(url),normalize(expected)
@@ -264,7 +271,18 @@ class Monitor:
                     data=await page.evaluate("""() => ({
                         title: document.title,
                         text: document.body?.innerText?.slice(0,80000) || '',
-                        articles: Array.from(document.querySelectorAll('article,[role="article"]')).filter(e=>e.getClientRects().length).slice(0,20).map(e=>e.innerText.slice(0,10000))
+                        articles: Array.from(document.querySelectorAll('article,[role="article"]')).filter(e=>e.getClientRects().length).slice(0,20).map(e=>e.innerText.slice(0,10000)),
+                        videos: Array.from(document.querySelectorAll('video')).filter(v=>{
+                            const r=v.getBoundingClientRect(), style=getComputedStyle(v);
+                            return r.width>=80 && r.height>=80 && style.visibility!=='hidden' &&
+                                style.display!=='none' && r.bottom>0 && r.right>0 &&
+                                r.top<innerHeight && r.left<innerWidth;
+                        }).map(v=>({ready:v.readyState,width:v.videoWidth,height:v.videoHeight,
+                            duration:Number.isFinite(v.duration)?v.duration:0, error:!!v.error})),
+                        ogUrl: document.querySelector('meta[property="og:url"]')?.content || '',
+                        canonical: document.querySelector('link[rel="canonical"]')?.href || '',
+                        ogVideo: document.querySelector('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"]')?.content || '',
+                        ogType: document.querySelector('meta[property="og:type"]')?.content || ''
                     })""")
                     visible=data['text']; lower=visible.casefold(); title=data['title'].strip()
                     lines={x.strip().casefold() for x in visible.splitlines() if x.strip()}
@@ -272,10 +290,13 @@ class Monitor:
                         self.cooldown[platform]=time.monotonic()+300
                         return 'UNKNOWN','Trang yêu cầu xác minh; tạm ngừng kiểm tra'
                     matched=same_post(final_url,url) or bool(original and original[2].startswith('share:') and final and final[0]==platform and not final[2].startswith('share:'))
+                    is_video=facebook_video_link(url) or facebook_video_link(final_url)
                     if matched:
                         missing={"this content isn't available right now","this content isn’t available right now","this content isn't available","this content isn’t available","this page isn't available","this page isn’t available","bài viết không khả dụng","nội dung này hiện không có","nội dung này hiện không khả dụng"}
+                        if is_video:
+                            missing.update({"this video isn't available","this video isn’t available","this video is unavailable","this reel isn't available","this reel isn’t available","this reel is unavailable","video unavailable","reel unavailable","video này không khả dụng","thước phim này không khả dụng"})
                         error_nav=bool(lines & {'go to feed','go back','visit help center','quay lại','đi tới bảng feed','truy cập trung tâm trợ giúp'})
-                        if (lines & missing and (error_nav or title.casefold()=='facebook')) or code in (404,410):
+                        if (lines & missing and (error_nav or title.casefold()=='facebook' or (is_video and not data['videos']))) or code in (404,410):
                             return 'UNAVAILABLE','Trình duyệt: Facebook báo nội dung không khả dụng'
                         def post_controls(text):
                             ls={x.strip().casefold() for x in text.splitlines() if x.strip()}
@@ -284,9 +305,17 @@ class Monitor:
                             return actions and timestamp
                         named_title=bool(re.search(r'.+\s[-–]\s.+\|\s*Facebook$',title,re.I))
                         if code==200 and final and not final[2].startswith('share:') and not (lines & missing):
+                            if is_video and facebook_video_link(final_url):
+                                loaded=[v for v in data['videos'] if v['ready']>=2 and v['width']>0 and v['height']>0 and not v['error']]
+                                canonical_ok=any(x and same_post(urljoin(final_url,x),final_url) for x in (data['ogUrl'],data['canonical']))
+                                if len(data['videos'])==1 and loaded:
+                                    return 'LIVE','Trình duyệt: Reel/Video đích hiển thị và đã tải dữ liệu hình ảnh'
+                                if canonical_ok and (data['ogVideo'] or data['ogType'].startswith('video')) and loaded:
+                                    return 'LIVE','Trình duyệt: video đã tải và metadata khớp link'
                             if any(post_controls(a) for a in data['articles']) or (named_title and post_controls(visible)):
                                 return 'LIVE','Trình duyệt: thấy bài viết, thời gian đăng và Like/Comment'
                     if attempt<4: await asyncio.sleep(1)
+                if facebook_video_link(url): return 'UNKNOWN','Trình duyệt: Reel/Video chưa tải được hình ảnh hoặc chưa xác minh được link đích'
                 return 'UNKNOWN','Trình duyệt: chưa thấy dấu hiệu LIVE/DIE đủ rõ'
             except Exception as exc:
                 LOG.warning('Browser check: %s',type(exc).__name__)
