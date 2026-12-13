@@ -315,6 +315,19 @@ class Monitor:
                         missing={x.replace('’',"'") for x in missing}
                         if is_video:
                             missing.update({"this video is no longer available","this reel is no longer available","this video is not available","this reel is not available","sorry, this video isn't available","sorry, this reel isn't available","this video isn't available right now","this reel isn't available right now","video not available","reel not available","video không còn khả dụng","video này không còn khả dụng","thước phim này không còn khả dụng"})
+                        if is_video:
+                            # Facebook's localized Reel unavailable screen, including wrapped text.
+                            normalized_text=re.sub(r'\s+',' ',visible.casefold().replace('’',"'")).strip()
+                            reel_headings={"thước phim này không hiển thị","reel này không hiển thị","this reel is unavailable","this reel isn't available","this reel is not available","this reel is no longer available","this reel isn't visible"}
+                            reel_details=("thước phim này đã bị gỡ hoặc không hiển thị với bạn","this reel has been removed or isn't available to you","this reel has been removed or is not available to you","this reel was removed or isn't available to you","this reel has been removed or isn't visible to you")
+                            reel_next={"xem thước phim tiếp theo","watch next reel","see next reel","watch the next reel","see the next reel","view next reel","next reel"}
+                            heading_found=bool(lines & reel_headings)
+                            detail_found=any(x in normalized_text for x in reel_details)
+                            next_found=bool(lines & reel_next)
+                            video_loaded=any(v['ready']>=2 and v['width']>0 and v['height']>0 and not v['error'] for v in data['videos'])
+                            if not video_loaded and ((heading_found and (detail_found or next_found)) or (detail_found and next_found)):
+                                return 'UNAVAILABLE','Facebook: Thước phim này không hiển thị — đã bị gỡ hoặc không xem được từ phiên kiểm tra'
+                            missing.update({"thước phim này không hiển thị","reel này không hiển thị","this reel isn't visible","this reel has been removed","thước phim này đã bị gỡ"})
                         error_nav=bool(lines & {'go to feed','go back','visit help center','quay lại','đi tới bảng feed','truy cập trung tâm trợ giúp'})
                         if (lines & missing and (error_nav or title.casefold()=='facebook' or (is_video and not data['videos']))) or code in (404,410):
                             return 'UNAVAILABLE','Trình duyệt: Facebook báo nội dung không khả dụng'+(' — '+sorted(lines & missing)[0] if lines & missing else f' (HTTP {code})')
