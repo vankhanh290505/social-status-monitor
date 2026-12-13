@@ -19,6 +19,8 @@ from dotenv import load_dotenv
 load_dotenv()
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 OWNER = os.getenv('OWNER_ID', '').strip()
+EXTRA_OWNERS = tuple(x.strip() for x in os.getenv('OWNER_IDS','').split(',') if x.strip())
+OWNER_IDS = tuple(dict.fromkeys(x for x in (OWNER,*EXTRA_OWNERS) if x))
 DB = os.getenv('DB_PATH', 'monitor.db')
 DEFAULT_INTERVAL = max(15, min(3600, int(os.getenv('CHECK_INTERVAL', '15'))))
 MAX_LINKS = 30
@@ -170,8 +172,9 @@ def classify(platform, expected, user, final_url, code, body):
     return 'UNKNOWN',f'HTTP {code}; metadata khớp={int(canonical_ok)}, tiêu đề bài={int(title_ok)}, nội dung/media={int(content_ok or media)}. Chưa đủ dữ liệu công khai'
 
 class Monitor:
-    def __init__(self):
-        self.db=sqlite3.connect(DB)
+    def __init__(self,owner='',db_path=DB,network=None):
+        self.owner=owner
+        self.db=sqlite3.connect(db_path)
         self.db.row_factory=sqlite3.Row
         self.db.executescript('''CREATE TABLE IF NOT EXISTS post_links(url TEXT PRIMARY KEY, platform TEXT, username TEXT, status TEXT DEFAULT 'UNKNOWN', observed TEXT DEFAULT 'UNKNOWN', reason TEXT DEFAULT '', candidate TEXT DEFAULT '', streak INTEGER DEFAULT 0, checked REAL DEFAULT 0, due REAL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
@@ -191,7 +194,15 @@ class Monitor:
         for row in self.db.execute("SELECT url FROM post_links WHERE delete_key=''").fetchall():
             self.db.execute('UPDATE post_links SET delete_key=? WHERE url=?',(uuid.uuid4().hex,row['url']))
         self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS post_links_delete_key ON post_links(delete_key)')
-        self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=asyncio.Lock(); self.pending_platform=None; self.pending_links=[]; self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
+        bound=self.db.execute("SELECT value FROM settings WHERE key='telegram_owner'").fetchone()
+        if owner and bound and bound[0]!=owner:
+            self.db.close()
+            raise RuntimeError('Database is bound to a different Telegram owner; keep the original OWNER_ID')
+        if owner and not bound:
+            self.db.execute("INSERT INTO settings(key,value) VALUES ('telegram_owner',?)",(owner,))
+        self.db.commit()
+        self.network=network if network is not None else {'cooldown':{},'next_request':0.0,'browser_lock':asyncio.Lock()}
+        self.cooldown=self.network['cooldown']; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=self.network['browser_lock']; self.pending_platform=None; self.pending_links=[]; self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
     def setting(self,k,default):
         row=self.db.execute('SELECT value FROM settings WHERE key=?',(k,)).fetchone(); return row[0] if row else default
     def put(self,k,v):
@@ -284,7 +295,7 @@ class Monitor:
     async def fetch(self,row):
         platform,url,user=row['platform'],row['url'],row['username']
         if self.cooldown.get(platform,0)>time.monotonic(): return 'UNKNOWN','Đang chờ hết giới hạn truy cập'
-        now=time.monotonic(); slot=max(now,self.next_request); self.next_request=slot+1.5
+        now=time.monotonic(); slot=max(now,self.network['next_request']); self.network['next_request']=slot+1.5
         await asyncio.sleep(max(0,slot-now))
         if self.cooldown.get(platform,0)>time.monotonic(): return 'UNKNOWN','Đang chờ hết giới hạn truy cập'
         if BROWSER_CHECK and platform=='Facebook': return await self.browser_fetch(row)
@@ -339,7 +350,7 @@ class Monitor:
     async def monitor_loop(self):
         while True:
             try:
-                if OWNER and self.setting('paused','0')!='1': await self.cycle()
+                if self.owner and self.setting('paused','0')!='1': await self.cycle()
             except Exception as exc: LOG.warning('Monitor: %s',type(exc).__name__)
             try: await asyncio.wait_for(self.wake.wait(),timeout=1)
             except asyncio.TimeoutError: pass
@@ -347,9 +358,9 @@ class Monitor:
     async def outbox(self):
         while True:
             try:
-                if OWNER:
+                if self.owner:
                     for r in self.db.execute('SELECT * FROM post_events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
-                        await self.send(OWNER,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {LABELS[r["old"]]} → {LABELS[r["new"]]}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}')
+                        await self.send(self.owner,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {LABELS[r["old"]]} → {LABELS[r["new"]]}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}')
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
             await asyncio.sleep(3)
@@ -436,7 +447,7 @@ class Monitor:
         msg=callback.get('message') or {}
         chat=msg.get('chat') or {}
         sender=str((callback.get('from') or {}).get('id',''))
-        if not OWNER or sender!=OWNER or str(chat.get('id',''))!=OWNER or chat.get('type')!='private':
+        if not self.owner or sender!=self.owner or str(chat.get('id',''))!=self.owner or chat.get('type')!='private':
             return
         await self.tg('answerCallbackQuery',callback_query_id=callback['id'])
         data=callback.get('data','')
@@ -446,29 +457,29 @@ class Monitor:
             parts=data.split(':')
             codes={'fb':'Facebook','ig':'Instagram','th':'Threads','all':None}
             if len(parts)==3 and parts[1] in codes and parts[2].isdigit():
-                return await self.send_list(OWNER,codes[parts[1]],int(parts[2]))
+                return await self.send_list(self.owner,codes[parts[1]],int(parts[2]))
             return
         if data.startswith(('delete:','confirm_delete:')):
             action,key=data.split(':',1)
             if not re.fullmatch(r'[0-9a-f]{32}',key): return
             row=self.db.execute('SELECT * FROM post_links WHERE delete_key=?',(key,)).fetchone()
             if not row:
-                return await self.send(OWNER,'Link này đã được xóa hoặc không còn trong danh sách.',reply_markup=self.back_menu())
+                return await self.send(self.owner,'Link này đã được xóa hoặc không còn trong danh sách.',reply_markup=self.back_menu())
             code={'Facebook':'fb','Instagram':'ig','Threads':'th'}[row['platform']]
             back={'text':'📋 Quay lại danh sách','callback_data':f'list:{code}:0'}
             if action=='delete':
                 keyboard={'inline_keyboard':[[{'text':'✅ Xác nhận xóa','callback_data':'confirm_delete:'+key}],[back]]}
-                return await self.send(OWNER,f'⚠️ XÁC NHẬN XÓA LINK\n\n👤 Tên: {row["note"] or "Chưa đặt tên"}\n🔗 {row["url"]}\n\nBot sẽ ngừng theo dõi link này. Lịch sử cũ vẫn được giữ.',reply_markup=keyboard)
+                return await self.send(self.owner,f'⚠️ XÁC NHẬN XÓA LINK\n\n👤 Tên: {row["note"] or "Chưa đặt tên"}\n🔗 {row["url"]}\n\nBot sẽ ngừng theo dõi link này. Lịch sử cũ vẫn được giữ.',reply_markup=keyboard)
             n=self.delete_link(row['url'],key)
-            return await self.send(OWNER,'✅ Đã xóa link khỏi danh sách và ngừng theo dõi.' if n else 'Link không còn trong danh sách.',reply_markup={'inline_keyboard':[[back],[{'text':'🔙 Menu chính','callback_data':'main_menu'}]]})
+            return await self.send(self.owner,'✅ Đã xóa link khỏi danh sách và ngừng theo dõi.' if n else 'Link không còn trong danh sách.',reply_markup={'inline_keyboard':[[back],[{'text':'🔙 Menu chính','callback_data':'main_menu'}]]})
     async def handle(self,msg):
         chat=msg.get('chat',{}); cid=str(chat.get('id','')); s=msg.get('text','').strip()
         if chat.get('type')!='private' or not s: return
         cmd=s.split(maxsplit=1)[0].split('@')[0].lower(); arg=s.split(maxsplit=1)[1] if len(s.split(maxsplit=1))>1 else ''
-        if not OWNER:
+        if not self.owner:
             if cmd=='/start': await self.send(cid,'ID Telegram của bạn: '+cid+'\nNhập ID này vào OWNER_ID trên Instabox rồi khởi động lại. Chưa bật giám sát.')
             return
-        if cid!=OWNER: return
+        if cid!=self.owner: return
         if s in MENU_LABELS:
             cmd=MENU_LABELS[s]; arg=''
         if cmd=='/start':
@@ -544,7 +555,7 @@ class Monitor:
         if len(new_links)>available:
             received+=f' (giới hạn còn {available} link)'
         return await self.note_prompt(cid,received,skipped)
-    async def polling(self):
+    async def polling(self,users):
         offset=0
         while True:
             try:
@@ -552,48 +563,82 @@ class Monitor:
                 for upd in updates:
                     offset=upd['update_id']+1
                     try:
-                        if 'callback_query' in upd: await self.handle_callback(upd['callback_query'])
-                        else: await self.handle(upd.get('message',{}))
+                        if 'callback_query' in upd:
+                            cb=upd['callback_query']
+                            cid=str((cb.get('from') or {}).get('id',''))
+                            worker=users.get(cid)
+                            if worker:
+                                await worker.handle_callback(cb)
+                            else:
+                                await self.tg('answerCallbackQuery',callback_query_id=cb['id'],text='Chưa được cấp quyền.')
+                        else:
+                            msg=upd.get('message',{})
+                            chat=msg.get('chat') or {}
+                            cid=str(chat.get('id',''))
+                            if chat.get('type')!='private' or str((msg.get('from') or {}).get('id',''))!=cid:
+                                continue
+                            worker=users.get(cid)
+                            if worker:
+                                await worker.handle(msg)
+                            elif msg.get('text','').strip().split('@')[0]=='/start':
+                                await self.send(cid,'ID Telegram của bạn: '+cid+'\nBạn chưa được cấp quyền. Gửi ID này cho người quản trị bot.')
                     except Exception as exc: LOG.warning('Command: %s',type(exc).__name__)
             except Exception as exc:
                 LOG.warning('Telegram polling: %s',type(exc).__name__); await asyncio.sleep(5)
     async def run(self):
+        # One Telegram poller, independent database and conversation state per allowed ID.
+        users={self.owner:self} if self.owner else {}
+        for uid in OWNER_IDS:
+            if uid not in users:
+                users[uid]=Monitor(uid,DB+'.user-'+uid+'.db',self.network)
+        workers=list(users.values())
         async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as self.http:
+            for worker in workers: worker.http=self.http
             await self.tg('getMe')
             try:
                 await self.tg('setMyCommands',commands=MENU_COMMANDS)
-                if OWNER:
-                    await self.tg('setMyCommands',scope={'type':'chat','chat_id':int(OWNER)},commands=MENU_COMMANDS)
-                    await self.tg('setChatMenuButton',chat_id=int(OWNER),menu_button={'type':'commands'})
                 LOG.info('Telegram command menu registered')
             except Exception as exc:
                 LOG.warning('Telegram menu: %s',type(exc).__name__)
-            LOG.info('Bot connected. %s','Monitoring enabled' if OWNER else 'Setup mode: send /start to obtain OWNER_ID')
+            for uid in users:
+                try:
+                    await self.tg('setMyCommands',scope={'type':'chat','chat_id':int(uid)},commands=MENU_COMMANDS)
+                    await self.tg('setChatMenuButton',chat_id=int(uid),menu_button={'type':'commands'})
+                except Exception as exc:
+                    LOG.info('Per-chat menu not yet set: %s',type(exc).__name__)
+            LOG.info('Bot connected. Authorized users: %d',len(users))
+            async def serve(browser=None):
+                for worker in workers: worker.browser=browser
+                await asyncio.gather(self.polling(users),*(w.monitor_loop() for w in workers),*(w.outbox() for w in workers))
             if not BROWSER_CHECK:
-                await asyncio.gather(self.polling(),self.monitor_loop(),self.outbox())
+                await serve()
                 return
             try:
                 from playwright.async_api import async_playwright
             except ImportError:
                 LOG.warning('Browser mode requires playwright: pip install playwright')
-                await asyncio.gather(self.polling(),self.monitor_loop(),self.outbox())
+                await serve()
                 return
             async with async_playwright() as pw:
                 executable=os.getenv('CHROMIUM_PATH') or shutil.which('chromium') or shutil.which('chromium-browser') or shutil.which('google-chrome')
+                browser=None
                 try:
                     options={'headless':True}
                     if executable: options['executable_path']=executable
-                    self.browser=await pw.chromium.launch(**options)
+                    browser=await pw.chromium.launch(**options)
                     LOG.info('Facebook public browser mode enabled')
                 except Exception as exc:
                     LOG.warning('Chromium unavailable: %s',type(exc).__name__)
                 try:
-                    await asyncio.gather(self.polling(),self.monitor_loop(),self.outbox())
+                    await serve(browser)
                 finally:
-                    if self.browser: await self.browser.close()
+                    if browser: await browser.close()
 
 if __name__=='__main__':
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     if not re.fullmatch(r'\d+:[A-Za-z0-9_-]+',TOKEN): raise SystemExit('Set BOT_TOKEN in environment or .env first.')
-    if OWNER and not OWNER.isdigit(): raise SystemExit('OWNER_ID must be your numeric Telegram private chat ID.')
-    asyncio.run(Monitor().run())
+    if any(not re.fullmatch(r'[1-9][0-9]{0,19}',uid) for uid in OWNER_IDS):
+        raise SystemExit('OWNER_ID and OWNER_IDS must contain positive numeric Telegram private chat IDs.')
+    if EXTRA_OWNERS and not OWNER:
+        raise SystemExit('Keep your original OWNER_ID when adding OWNER_IDS.')
+    asyncio.run(Monitor(OWNER,DB).run())
