@@ -371,14 +371,11 @@ class Monitor:
         elif result==old: candidate=''; streak=0
         else:
             streak=streak+1 if candidate==result else 1; candidate=result
-            if streak>=2:
+            # Establish the first known status immediately; later changes need two observations.
+            if old=='UNKNOWN' or streak>=2:
                 new=result; candidate=''; streak=0
                 self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,old,new,reason,now,row['note'],row['deal_owner'],row['remarks']))
                 initial_reported=1
-        if old=='UNKNOWN' and new=='UNKNOWN' and candidate and not initial_reported:
-            pending_reason=f'Lần 1: {LABELS[result]} — đang xác minh lần 2. {reason}'
-            self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,'UNKNOWN','UNKNOWN',pending_reason,now,row['note'],row['deal_owner'],row['remarks']))
-            initial_reported=1
         delay= self.interval() if not candidate else max(15,min(self.interval(),60))
         self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=?,initial_reported=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,initial_reported,url)); self.db.commit()
     async def cycle(self,force=False):
@@ -424,7 +421,7 @@ class Monitor:
                             await self.send(self.owner,message)
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
-            await asyncio.sleep(3)
+            await asyncio.sleep(1)
     def list_rows(self,platform=None):
         if platform:
             return self.db.execute('SELECT * FROM post_links WHERE platform=? ORDER BY url',(platform,)).fetchall()
