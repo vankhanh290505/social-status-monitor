@@ -31,6 +31,19 @@ CANON = {'Facebook':'www.facebook.com','Instagram':'www.instagram.com','Threads'
 RESERVED = {'p','reel','reels','stories','explore','accounts','login','checkpoint','challenge','share','watch','groups','pages','events','marketplace','help','privacy','settings','search','about','home','feed','notifications','direct','oauth','intent','t','post','photo','photos','video','videos','plugins','l.php','login.php','recover','recover.php','dialog','policies'}
 LABELS = {'LIVE':'🟢 LIVE','PRIVATE':'🔒 PRIVATE','UNAVAILABLE':'🔴 DIE / LINK KHÔNG KHẢ DỤNG','UNKNOWN':'⚪ CHƯA XÁC ĐỊNH'}
 
+MENU_COMMANDS = [
+    {'command':'start','description':'🏠 Bảng điều khiển'},
+    {'command':'add_fb','description':'➕ Thêm post Facebook'},
+    {'command':'add_ig','description':'➕ Thêm post Instagram'},
+    {'command':'add_threads','description':'➕ Thêm post Threads'},
+    {'command':'list_fb','description':'📋 Xem danh sách Facebook'},
+    {'command':'list_ig','description':'📋 Xem danh sách Instagram'},
+    {'command':'list_threads','description':'📋 Xem danh sách Threads'},
+]
+ADD_PLATFORMS = {'/add_fb':'Facebook','/add_ig':'Instagram','/add_threads':'Threads'}
+LIST_PLATFORMS = {'/list_fb':'Facebook','/list_ig':'Instagram','/list_threads':'Threads'}
+MENU_LABELS = {item['description']:'/'+item['command'] for item in MENU_COMMANDS}
+
 def stamp(t=None):
     return datetime.fromtimestamp(time.time() if t is None else t,TZ).strftime('%H:%M:%S %d/%m/%Y')
 
@@ -163,7 +176,7 @@ class Monitor:
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS post_events(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,old TEXT,new TEXT,reason TEXT,at REAL,sent INTEGER DEFAULT 0);
         ''')
-        self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=asyncio.Lock()
+        self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=asyncio.Lock(); self.pending_platform=None
     def setting(self,k,default):
         row=self.db.execute('SELECT value FROM settings WHERE key=?',(k,)).fetchone(); return row[0] if row else default
     def put(self,k,v):
@@ -174,12 +187,14 @@ class Monitor:
             obj=await r.json(content_type=None)
             if not obj.get('ok'): raise RuntimeError('Telegram '+method+' HTTP '+str(r.status))
             return obj['result']
-    async def send(self,chat,msg):
+    async def send(self,chat,msg,reply_markup=None):
         # Split by line to stay under Telegram's message length limit.
         while msg:
             i=len(msg) if len(msg)<=3800 else msg.rfind('\n',0,3800)
             if i<=0: i=3800
-            await self.tg('sendMessage',chat_id=int(chat),text=msg[:i],link_preview_options={'is_disabled':True})
+            extra={'reply_markup':reply_markup} if reply_markup else {}
+            await self.tg('sendMessage',chat_id=int(chat),text=msg[:i],link_preview_options={'is_disabled':True},**extra)
+            reply_markup=None
             msg=msg[i:].lstrip('\n')
     async def browser_fetch(self,row):
         platform,url=row['platform'],row['url']
@@ -238,7 +253,19 @@ class Monitor:
                             actions=bool(ls & {'like','thích'}) and bool(ls & {'comment','bình luận'})
                             timestamp=any(re.fullmatch(r'\d+\s*(?:s|m|h|d|w|y|phút|giờ|ngày|tuần)(?:\s+ago)?',x) or x in ('just now','vừa xong') for x in ls)
                             return actions and timestamp
-                        named_title=bool(re.search(r'.+\s[-–]\s.+\|\s*Facebook
+                        named_title=bool(re.search(r'.+\s[-–]\s.+\|\s*Facebook$',title,re.I))
+                        if code==200 and final and not final[2].startswith('share:') and not (lines & missing):
+                            if any(post_controls(a) for a in data['articles']) or (named_title and post_controls(visible)):
+                                return 'LIVE','Trình duyệt: thấy bài viết, thời gian đăng và Like/Comment'
+                    if attempt<4: await asyncio.sleep(1)
+                return 'UNKNOWN','Trình duyệt: chưa thấy dấu hiệu LIVE/DIE đủ rõ'
+            except Exception as exc:
+                LOG.warning('Browser check: %s',type(exc).__name__)
+                return 'UNKNOWN','Lỗi trình duyệt hoặc hết thời gian chờ'
+            finally:
+                if ctx:
+                    with contextlib.suppress(Exception): await ctx.close()
+    async def fetch(self,row):
         platform,url,user=row['platform'],row['url'],row['username']
         if self.cooldown.get(platform,0)>time.monotonic(): return 'UNKNOWN','Đang chờ hết giới hạn truy cập'
         now=time.monotonic(); slot=max(now,self.next_request); self.next_request=slot+1.5
@@ -308,9 +335,12 @@ class Monitor:
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
             await asyncio.sleep(3)
-    def listing(self):
-        rows=self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
-        if not rows: return 'Chưa có link. Gửi link bài viết để thêm.'
+    def listing(self,platform=None):
+        if platform:
+            rows=self.db.execute('SELECT * FROM post_links WHERE platform=? ORDER BY url',(platform,)).fetchall()
+        else:
+            rows=self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
+        if not rows: return 'Chưa có bài viết '+(platform or 'nào')+' trong danh sách.'
         return '\n\n'.join(f'{i}. {LABELS[r["status"]]} — {r["platform"]}\n{r["url"]}\nLần gần nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '') for i,r in enumerate(rows,1))
     def extract(self,s):
         raw=re.findall(r'(?<![\w.@/-])(?:(?:https?://)?(?:www\.|m\.|web\.)?(?:facebook\.com|instagram\.com|threads\.(?:net|com)|fb\.watch)/[^\s<>]+)',s,re.I)
@@ -323,8 +353,31 @@ class Monitor:
             if cmd=='/start': await self.send(cid,'ID Telegram của bạn: '+cid+'\nNhập ID này vào OWNER_ID trên Instabox rồi khởi động lại. Chưa bật giám sát.')
             return
         if cid!=OWNER: return
-        if cmd in ('/start','/help'):
-            return await self.send(cid,'SOCIAL POST MONITOR\nGửi link bài viết hoặc /add + link để thêm.\n/list — danh sách\n/check — kiểm tra ngay\n/remove + link — xóa\n/interval 15 — đặt chu kỳ (15–3600 giây)\n/history — lịch sử\n/pause — dừng\n/resume — tiếp tục\n/stats — thống kê\nChỉ báo thay đổi sau 2 lần xác minh. DIE nghĩa là link không khả dụng, không khẳng định bài viết bị xóa.')
+        if s in MENU_LABELS:
+            cmd=MENU_LABELS[s]; arg=''
+        if cmd=='/start':
+            self.pending_platform=None
+            counts=dict(self.db.execute('SELECT platform,count(*) FROM post_links GROUP BY platform').fetchall())
+            dashboard='🏠 BẢNG ĐIỀU KHIỂN\n\n'
+            dashboard+='\n'.join(f'{p}: {counts.get(p,0)} bài viết' for p in ('Facebook','Instagram','Threads'))
+            dashboard+=f'\n\n⏱ Chu kỳ: {self.interval()} giây\n'+('⏸ Tạm dừng' if self.setting('paused','0')=='1' else '🟢 Đang theo dõi')+'\n\nChọn chức năng bên dưới hoặc mở Menu.'
+            keyboard=[[{'text':x['description']}] for x in MENU_COMMANDS[1:]]
+            return await self.send(cid,dashboard,reply_markup={'keyboard':keyboard,'resize_keyboard':True,'is_persistent':True})
+        if cmd=='/help':
+            return await self.send(cid,'Lệnh bổ sung:\n/add + link — thêm link bất kỳ\n/list — toàn bộ danh sách\n/check — kiểm tra ngay\n/remove + link — xóa\n/interval 15 — đặt chu kỳ\n/history — lịch sử\n/pause — dừng\n/resume — tiếp tục\n/stats — thống kê\n/cancel — hủy thao tác thêm.\nDIE nghĩa là link không khả dụng, không khẳng định bài viết bị xóa.')
+        if cmd=='/cancel':
+            self.pending_platform=None
+            return await self.send(cid,'Đã hủy thao tác.')
+        if cmd in LIST_PLATFORMS:
+            self.pending_platform=None
+            p=LIST_PLATFORMS[cmd]
+            return await self.send(cid,'📋 DANH SÁCH '+p.upper()+'\n\n'+self.listing(p))
+        if cmd in ADD_PLATFORMS:
+            self.pending_platform=ADD_PLATFORMS[cmd]
+            if not arg:
+                return await self.send(cid,'➕ THÊM POST '+self.pending_platform.upper()+'\nGửi một hoặc nhiều link bài viết, mỗi link một dòng. Gửi /cancel để hủy.')
+        elif cmd.startswith('/'):
+            self.pending_platform=None
         if cmd=='/list': return await self.send(cid,self.listing())
         if cmd=='/stats':
             counts={r[0]:r[1] for r in self.db.execute('SELECT status,count(*) FROM post_links GROUP BY status')}
@@ -352,13 +405,20 @@ class Monitor:
             n=0
             for _,url,_ in self.extract(arg): n+=self.db.execute('DELETE FROM post_links WHERE url=?',(url,)).rowcount
             self.db.commit(); return await self.send(cid,f'Đã xóa {n} link. Cú pháp: /remove https://...')
-        links=self.extract(arg if cmd=='/add' else s)
-        if not links: return await self.send(cid,'Gửi link bài viết Facebook, Instagram hoặc Threads. Hỗ trợ post, reel, video và link share Facebook.')
+        if cmd.startswith('/') and cmd not in ADD_PLATFORMS and cmd!='/add':
+            return await self.send(cid,'Lệnh không hợp lệ. Gửi /start hoặc /help.')
+        links=self.extract(arg if cmd=='/add' or cmd in ADD_PLATFORMS else s)
+        target=self.pending_platform
+        skipped=sum(1 for x in links if target and x[0]!=target)
+        if target: links=[x for x in links if x[0]==target]
+        if not links:
+            return await self.send(cid,'Vui lòng gửi link bài viết '+(target or 'Facebook, Instagram hoặc Threads')+' hợp lệ.'+(f' Đã bỏ qua {skipped} link khác nền tảng.' if skipped else ''))
         n=0; total=self.db.execute('SELECT count(*) FROM post_links').fetchone()[0]
         for platform,url,user in links:
             if total+n>=MAX_LINKS: break
             n+=self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username) VALUES (?,?,?)',(url,platform,user)).rowcount
-        self.db.commit(); self.wake.set(); await self.send(cid,f'Đã thêm {n} link mới. Tổng {total+n}/{MAX_LINKS}. Dùng /list để xem trạng thái.')
+        self.db.commit(); self.wake.set(); self.pending_platform=None
+        await self.send(cid,f'✅ Đã thêm {n} link mới'+(f' — {target}' if target else '')+f'. Tổng {total+n}/{MAX_LINKS}.'+(f'\nBỏ qua {skipped} link khác nền tảng.' if skipped else '')+'\nChọn danh sách trong Menu để xem trạng thái.')
     async def polling(self):
         offset=0
         while True:
@@ -373,6 +433,14 @@ class Monitor:
     async def run(self):
         async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as self.http:
             await self.tg('getMe')
+            try:
+                await self.tg('setMyCommands',commands=MENU_COMMANDS)
+                if OWNER:
+                    await self.tg('setMyCommands',scope={'type':'chat','chat_id':int(OWNER)},commands=MENU_COMMANDS)
+                    await self.tg('setChatMenuButton',chat_id=int(OWNER),menu_button={'type':'commands'})
+                LOG.info('Telegram command menu registered')
+            except Exception as exc:
+                LOG.warning('Telegram menu: %s',type(exc).__name__)
             LOG.info('Bot connected. %s','Monitoring enabled' if OWNER else 'Setup mode: send /start to obtain OWNER_ID')
             if not BROWSER_CHECK:
                 await asyncio.gather(self.polling(),self.monitor_loop(),self.outbox())
@@ -396,160 +464,6 @@ class Monitor:
                     await asyncio.gather(self.polling(),self.monitor_loop(),self.outbox())
                 finally:
                     if self.browser: await self.browser.close()
-
-if __name__=='__main__':
-    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
-    if not re.fullmatch(r'\d+:[A-Za-z0-9_-]+',TOKEN): raise SystemExit('Set BOT_TOKEN in environment or .env first.')
-    if OWNER and not OWNER.isdigit(): raise SystemExit('OWNER_ID must be your numeric Telegram private chat ID.')
-    asyncio.run(Monitor().run())
-,title,re.I))
-                        if code==200 and final and not final[2].startswith('share:') and not (lines & missing):
-                            if any(post_controls(a) for a in data['articles']) or (named_title and post_controls(visible)):
-                                return 'LIVE','Trình duyệt: thấy bài viết, thời gian đăng và Like/Comment'
-                    if attempt<4: await asyncio.sleep(1)
-                return 'UNKNOWN','Trình duyệt: chưa thấy dấu hiệu LIVE/DIE đủ rõ'
-            except Exception as exc:
-                LOG.warning('Browser check: %s',type(exc).__name__)
-                return 'UNKNOWN','Lỗi trình duyệt hoặc hết thời gian chờ'
-            finally:
-                if ctx:
-                    with contextlib.suppress(Exception): await ctx.close()
-    async def fetch(self,row):
-        platform,url,user=row['platform'],row['url'],row['username']
-        if self.cooldown.get(platform,0)>time.monotonic(): return 'UNKNOWN','Đang chờ hết giới hạn truy cập'
-        now=time.monotonic(); slot=max(now,self.next_request); self.next_request=slot+1.5
-        await asyncio.sleep(max(0,slot-now))
-        if self.cooldown.get(platform,0)>time.monotonic(): return 'UNKNOWN','Đang chờ hết giới hạn truy cập'
-        current=url
-        try:
-            for _ in range(5):
-                p=urlsplit(current)
-                if p.scheme!='https' or p.username or p.password or p.port not in (None,443) or HOSTS.get(p.hostname)!=platform:
-                    return 'UNKNOWN','Chuyển hướng ngoài nền tảng'
-                async with self.http.get(current,allow_redirects=False,headers={'User-Agent':'SocialStatusMonitor/1.0','Accept':'text/html,application/xhtml+xml','Accept-Language':'en-US,en;q=0.8'},timeout=aiohttp.ClientTimeout(total=20)) as r:
-                    if r.status in (301,302,303,307,308):
-                        loc=r.headers.get('Location')
-                        if not loc: return 'UNKNOWN','Chuyển hướng thiếu địa chỉ'
-                        current=urljoin(current,loc); continue
-                    if r.status in (403,429):
-                        retry=r.headers.get('Retry-After',''); delay=max(300,int(retry)) if retry.isdigit() else 300
-                        self.cooldown[platform]=time.monotonic()+delay
-                        return 'UNKNOWN',f'HTTP {r.status}: tạm ngừng kiểm tra nền tảng'
-                    chunks=[]; size=0
-                    async for chunk in r.content.iter_chunked(32768):
-                        chunks.append(chunk); size+=len(chunk)
-                        if size>=2_000_000: break
-                    body=b''.join(chunks)[:2_000_000]
-                    return classify(platform,url,user,str(r.url),r.status,body.decode('utf-8','replace'))
-            return 'UNKNOWN','Quá nhiều chuyển hướng'
-        except (aiohttp.ClientError,asyncio.TimeoutError,ValueError): return 'UNKNOWN','Lỗi mạng hoặc hết thời gian chờ'
-    def record(self,url,result,reason):
-        row=self.db.execute('SELECT * FROM post_links WHERE url=?',(url,)).fetchone()
-        if not row: return
-        now=time.time(); old=row['status']; candidate=row['candidate']; streak=row['streak']; new=old
-        if result=='UNKNOWN': candidate=''; streak=0
-        elif result==old: candidate=''; streak=0
-        else:
-            streak=streak+1 if candidate==result else 1; candidate=result
-            if streak>=2:
-                new=result; candidate=''; streak=0
-                if old!='UNKNOWN': self.db.execute('INSERT INTO post_events(url,old,new,reason,at) VALUES (?,?,?,?,?)',(url,old,new,reason,now))
-        delay= self.interval() if not candidate else max(15,min(self.interval(),60))
-        self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,url)); self.db.commit()
-    async def cycle(self,force=False):
-        async with self.check_lock:
-            rows=self.db.execute('SELECT * FROM post_links '+('' if force else 'WHERE due<=? ')+'ORDER BY due',() if force else (time.time(),)).fetchall()
-            for i in range(0,len(rows),3):
-                batch=rows[i:i+3]
-                results=await asyncio.gather(*(self.fetch(r) for r in batch),return_exceptions=True)
-                for r,result in zip(batch,results):
-                    if isinstance(result,Exception): result=('UNKNOWN','Lỗi kiểm tra nội bộ')
-                    self.record(r['url'],*result)
-            return len(rows)
-    async def monitor_loop(self):
-        while True:
-            try:
-                if OWNER and self.setting('paused','0')!='1': await self.cycle()
-            except Exception as exc: LOG.warning('Monitor: %s',type(exc).__name__)
-            try: await asyncio.wait_for(self.wake.wait(),timeout=1)
-            except asyncio.TimeoutError: pass
-            self.wake.clear()
-    async def outbox(self):
-        while True:
-            try:
-                if OWNER:
-                    for r in self.db.execute('SELECT * FROM post_events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
-                        await self.send(OWNER,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}\nPhát hiện: {stamp(r["at"])}\n{r["reason"]}')
-                        self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
-            except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
-            await asyncio.sleep(3)
-    def listing(self):
-        rows=self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
-        if not rows: return 'Chưa có link. Gửi link bài viết để thêm.'
-        return '\n\n'.join(f'{i}. {LABELS[r["status"]]} — {r["platform"]}\n{r["url"]}\nLần gần nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '') for i,r in enumerate(rows,1))
-    def extract(self,s):
-        raw=re.findall(r'(?<![\w.@/-])(?:(?:https?://)?(?:www\.|m\.|web\.)?(?:facebook\.com|instagram\.com|threads\.(?:net|com)|fb\.watch)/[^\s<>]+)',s,re.I)
-        return list(dict.fromkeys(n for x in raw if (n:=normalize(x))))
-    async def handle(self,msg):
-        chat=msg.get('chat',{}); cid=str(chat.get('id','')); s=msg.get('text','').strip()
-        if chat.get('type')!='private' or not s: return
-        cmd=s.split(maxsplit=1)[0].split('@')[0].lower(); arg=s.split(maxsplit=1)[1] if len(s.split(maxsplit=1))>1 else ''
-        if not OWNER:
-            if cmd=='/start': await self.send(cid,'ID Telegram của bạn: '+cid+'\nNhập ID này vào OWNER_ID trên Instabox rồi khởi động lại. Chưa bật giám sát.')
-            return
-        if cid!=OWNER: return
-        if cmd in ('/start','/help'):
-            return await self.send(cid,'SOCIAL POST MONITOR\nGửi link bài viết hoặc /add + link để thêm.\n/list — danh sách\n/check — kiểm tra ngay\n/remove + link — xóa\n/interval 15 — đặt chu kỳ (15–3600 giây)\n/history — lịch sử\n/pause — dừng\n/resume — tiếp tục\n/stats — thống kê\nChỉ báo thay đổi sau 2 lần xác minh. DIE nghĩa là link không khả dụng, không khẳng định bài viết bị xóa.')
-        if cmd=='/list': return await self.send(cid,self.listing())
-        if cmd=='/stats':
-            counts={r[0]:r[1] for r in self.db.execute('SELECT status,count(*) FROM post_links GROUP BY status')}
-            return await self.send(cid,'Tổng: '+str(sum(counts.values()))+'\n'+'\n'.join(f'{v}: {counts.get(k,0)}' for k,v in LABELS.items())+f'\nChu kỳ: {self.interval()} giây\n'+('Tạm dừng' if self.setting('paused','0')=='1' else 'Đang theo dõi'))
-        if cmd=='/history':
-            rows=self.db.execute('SELECT * FROM post_events ORDER BY id DESC LIMIT 20').fetchall()
-            return await self.send(cid,'\n\n'.join(f'{stamp(r["at"])}\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}' for r in rows) or 'Chưa có thay đổi.')
-        if cmd=='/interval':
-            if not arg.isdigit() or not 15<=int(arg)<=3600: return await self.send(cid,'Ví dụ: /interval 15 (15–3600 giây).')
-            self.put('interval',int(arg)); self.db.execute('UPDATE post_links SET due=? WHERE candidate=""',(time.time()+int(arg),)); self.db.commit(); self.wake.set()
-            return await self.send(cid,'Đã đặt chu kỳ '+arg+' giây.')
-        if cmd in ('/pause','/resume'):
-            self.put('paused','1' if cmd=='/pause' else '0'); self.wake.set()
-            return await self.send(cid,'Đã tạm dừng. Lượt đang chạy có thể hoàn tất.' if cmd=='/pause' else 'Đã tiếp tục theo dõi.')
-        if cmd=='/check':
-            if self.check_lock.locked(): return await self.send(cid,'Một lượt kiểm tra đang chạy. Xem /list sau khi hoàn tất.')
-            if getattr(self,'manual_at',0)+30>time.monotonic(): return await self.send(cid,'Vui lòng cách các lượt kiểm tra thủ công ít nhất 30 giây.')
-            self.manual_at=time.monotonic(); await self.send(cid,'Bắt đầu kiểm tra danh sách.')
-            async def manual():
-                try:
-                    await self.cycle(force=True); await self.send(cid,self.listing())
-                except Exception as exc: LOG.warning('Manual: %s',type(exc).__name__)
-            self.manual_task=asyncio.create_task(manual()); return
-        if cmd=='/remove':
-            n=0
-            for _,url,_ in self.extract(arg): n+=self.db.execute('DELETE FROM post_links WHERE url=?',(url,)).rowcount
-            self.db.commit(); return await self.send(cid,f'Đã xóa {n} link. Cú pháp: /remove https://...')
-        links=self.extract(arg if cmd=='/add' else s)
-        if not links: return await self.send(cid,'Gửi link bài viết Facebook, Instagram hoặc Threads. Hỗ trợ post, reel, video và link share Facebook.')
-        n=0; total=self.db.execute('SELECT count(*) FROM post_links').fetchone()[0]
-        for platform,url,user in links:
-            if total+n>=MAX_LINKS: break
-            n+=self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username) VALUES (?,?,?)',(url,platform,user)).rowcount
-        self.db.commit(); self.wake.set(); await self.send(cid,f'Đã thêm {n} link mới. Tổng {total+n}/{MAX_LINKS}. Dùng /list để xem trạng thái.')
-    async def polling(self):
-        offset=0
-        while True:
-            try:
-                updates=await self.tg('getUpdates',offset=offset,timeout=25,allowed_updates=['message'])
-                for upd in updates:
-                    offset=upd['update_id']+1
-                    try: await self.handle(upd.get('message',{}))
-                    except Exception as exc: LOG.warning('Command: %s',type(exc).__name__)
-            except Exception as exc:
-                LOG.warning('Telegram polling: %s',type(exc).__name__); await asyncio.sleep(5)
-    async def run(self):
-        async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as self.http:
-            await self.tg('getMe')
-            LOG.info('Bot connected. %s','Monitoring enabled' if OWNER else 'Setup mode: send /start to obtain OWNER_ID')
-            await asyncio.gather(self.polling(),self.monitor_loop(),self.outbox())
 
 if __name__=='__main__':
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
