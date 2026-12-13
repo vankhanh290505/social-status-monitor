@@ -176,7 +176,11 @@ class Monitor:
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS post_events(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,old TEXT,new TEXT,reason TEXT,at REAL,sent INTEGER DEFAULT 0);
         ''')
-        self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=asyncio.Lock(); self.pending_platform=None
+        if 'note' not in {row[1] for row in self.db.execute('PRAGMA table_info(post_links)')}:
+            self.db.execute("ALTER TABLE post_links ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        if 'note' not in {row[1] for row in self.db.execute('PRAGMA table_info(post_events)')}:
+            self.db.execute("ALTER TABLE post_events ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=asyncio.Lock(); self.pending_platform=None; self.pending_links=[]
     def setting(self,k,default):
         row=self.db.execute('SELECT value FROM settings WHERE key=?',(k,)).fetchone(); return row[0] if row else default
     def put(self,k,v):
@@ -306,7 +310,7 @@ class Monitor:
             streak=streak+1 if candidate==result else 1; candidate=result
             if streak>=2:
                 new=result; candidate=''; streak=0
-                if old!='UNKNOWN': self.db.execute('INSERT INTO post_events(url,old,new,reason,at) VALUES (?,?,?,?,?)',(url,old,new,reason,now))
+                if old!='UNKNOWN': self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note) VALUES (?,?,?,?,?,?)',(url,old,new,reason,now,row['note']))
         delay= self.interval() if not candidate else max(15,min(self.interval(),60))
         self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,url)); self.db.commit()
     async def cycle(self,force=False):
@@ -332,7 +336,7 @@ class Monitor:
             try:
                 if OWNER:
                     for r in self.db.execute('SELECT * FROM post_events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
-                        await self.send(OWNER,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}\nPhát hiện: {stamp(r["at"])}\n{r["reason"]}')
+                        await self.send(OWNER,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\nTên: {r["note"] or "Chưa đặt tên"}\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}\nPhát hiện: {stamp(r["at"])}\n{r["reason"]}')
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
             await asyncio.sleep(3)
@@ -342,7 +346,7 @@ class Monitor:
         else:
             rows=self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
         if not rows: return 'Chưa có bài viết '+(platform or 'nào')+' trong danh sách.'
-        return '\n\n'.join(f'{i}. {LABELS[r["status"]]} — {r["platform"]}\n{r["url"]}\nLần gần nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '') for i,r in enumerate(rows,1))
+        return '\n\n'.join(f'{i}. {LABELS[r["status"]]} — {r["platform"]}\nTên: {r["note"] or "Chưa đặt tên"}\n{r["url"]}\nLần gần nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '') for i,r in enumerate(rows,1))
     def extract(self,s):
         raw=re.findall(r'(?<![\w.@/-])(?:(?:https?://)?(?:www\.|m\.|web\.)?(?:facebook\.com|instagram\.com|threads\.(?:net|com)|fb\.watch)/[^\s<>]+)',s,re.I)
         return list(dict.fromkeys(n for x in raw if (n:=normalize(x))))
@@ -350,6 +354,26 @@ class Monitor:
         label=platform or 'Facebook/Instagram/Threads'
         back={'inline_keyboard':[[{'text':'🔙 Menu chính','callback_data':'main_menu'}]]}
         await self.send(cid,'<b>➕ THÊM POST MỚI</b>\n━━━━━━━━━━━━━━━━━━\n\nVui lòng gửi Post '+label+'.\n\n<i>👇 Hoặc bấm nút bên dưới để quay lại.</i>',reply_markup=back,parse_mode='HTML')
+    def back_menu(self):
+        return {'inline_keyboard':[[{'text':'🔙 Menu chính','callback_data':'main_menu'}]]}
+    async def note_prompt(self,cid,received,skipped=0):
+        summary=html.escape(received)
+        msg='<b>✅ Đã nhận:</b> '+summary
+        if skipped: msg+=f'\nĐã bỏ qua {skipped} link khác nền tảng.'
+        msg+='\n\n👤 Vui lòng nhập <b>TÊN kèm GHI CHÚ</b> (gộp chung một dòng).\nVí dụ: <i>Nguyễn Văn A - Bài viết 1</i>'
+        if len(self.pending_links)>1: msg+='\n\nTên và ghi chú này sẽ dùng chung cho các link vừa gửi.'
+        await self.send(cid,msg,reply_markup=self.back_menu(),parse_mode='HTML')
+    async def save_pending(self,cid,note):
+        if '\n' in note or '\r' in note or len(note)>200 or self.extract(note):
+            return await self.send(cid,'Vui lòng nhập tên kèm ghi chú bằng một dòng, tối đa 200 ký tự, không phải link.',reply_markup=self.back_menu())
+        total=self.db.execute('SELECT count(*) FROM post_links').fetchone()[0]
+        added=0
+        with self.db:
+            for platform,url,user in self.pending_links:
+                if total+added>=MAX_LINKS: break
+                added+=self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username,note) VALUES (?,?,?,?)',(url,platform,user,note)).rowcount
+        self.pending_links=[]; self.pending_platform=None; self.wake.set()
+        await self.send(cid,f'✅ Đã thêm {added} post mới.\n👤 Tên: {note}\nTổng: {total+added}/{MAX_LINKS}.\n'+('Bot sẽ tự động kiểm tra trạng thái.' if added else 'Không có link mới hoặc đã đạt giới hạn.'),reply_markup=self.back_menu())
     async def handle_callback(self,callback):
         msg=callback.get('message') or {}
         chat=msg.get('chat') or {}
@@ -370,7 +394,7 @@ class Monitor:
         if s in MENU_LABELS:
             cmd=MENU_LABELS[s]; arg=''
         if cmd=='/start':
-            self.pending_platform=None
+            self.pending_platform=None; self.pending_links=[]
             counts=dict(self.db.execute('SELECT platform,count(*) FROM post_links GROUP BY platform').fetchall())
             dashboard='🏠 BẢNG ĐIỀU KHIỂN\n\n'
             dashboard+='\n'.join(f'{p}: {counts.get(p,0)} bài viết' for p in ('Facebook','Instagram','Threads'))
@@ -380,18 +404,20 @@ class Monitor:
         if cmd=='/help':
             return await self.send(cid,'Lệnh bổ sung:\n/add + link — thêm link bất kỳ\n/list — toàn bộ danh sách\n/check — kiểm tra ngay\n/remove + link — xóa\n/interval 15 — đặt chu kỳ\n/history — lịch sử\n/pause — dừng\n/resume — tiếp tục\n/stats — thống kê\n/cancel — hủy thao tác thêm.\nDIE nghĩa là link không khả dụng, không khẳng định bài viết bị xóa.')
         if cmd=='/cancel':
-            self.pending_platform=None
+            self.pending_platform=None; self.pending_links=[]
             return await self.send(cid,'Đã hủy thao tác.')
         if cmd in LIST_PLATFORMS:
-            self.pending_platform=None
+            self.pending_platform=None; self.pending_links=[]
             p=LIST_PLATFORMS[cmd]
             return await self.send(cid,'📋 DANH SÁCH '+p.upper()+'\n\n'+self.listing(p))
         if cmd in ADD_PLATFORMS:
-            self.pending_platform=ADD_PLATFORMS[cmd]
+            self.pending_links=[]; self.pending_platform=ADD_PLATFORMS[cmd]
             if not arg:
                 return await self.add_prompt(cid,self.pending_platform)
         elif cmd.startswith('/'):
-            self.pending_platform=None
+            self.pending_platform=None; self.pending_links=[]
+        elif self.pending_links:
+            return await self.save_pending(cid,s)
         if cmd=='/add' and not arg: return await self.add_prompt(cid)
         if cmd=='/list': return await self.send(cid,self.listing())
         if cmd=='/stats':
@@ -399,7 +425,7 @@ class Monitor:
             return await self.send(cid,'Tổng: '+str(sum(counts.values()))+'\n'+'\n'.join(f'{v}: {counts.get(k,0)}' for k,v in LABELS.items())+f'\nChu kỳ: {self.interval()} giây\n'+('Tạm dừng' if self.setting('paused','0')=='1' else 'Đang theo dõi'))
         if cmd=='/history':
             rows=self.db.execute('SELECT * FROM post_events ORDER BY id DESC LIMIT 20').fetchall()
-            return await self.send(cid,'\n\n'.join(f'{stamp(r["at"])}\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}' for r in rows) or 'Chưa có thay đổi.')
+            return await self.send(cid,'\n\n'.join(f'{stamp(r["at"])}\nTên: {r["note"] or "Chưa đặt tên"}\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}' for r in rows) or 'Chưa có thay đổi.')
         if cmd=='/interval':
             if not arg.isdigit() or not 15<=int(arg)<=3600: return await self.send(cid,'Ví dụ: /interval 15 (15–3600 giây).')
             self.put('interval',int(arg)); self.db.execute('UPDATE post_links SET due=? WHERE candidate=""',(time.time()+int(arg),)); self.db.commit(); self.wake.set()
@@ -428,12 +454,18 @@ class Monitor:
         if target: links=[x for x in links if x[0]==target]
         if not links:
             return await self.send(cid,'Vui lòng gửi link bài viết '+(target or 'Facebook, Instagram hoặc Threads')+' hợp lệ.'+(f' Đã bỏ qua {skipped} link khác nền tảng.' if skipped else ''))
-        n=0; total=self.db.execute('SELECT count(*) FROM post_links').fetchone()[0]
-        for platform,url,user in links:
-            if total+n>=MAX_LINKS: break
-            n+=self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username) VALUES (?,?,?)',(url,platform,user)).rowcount
-        self.db.commit(); self.wake.set(); self.pending_platform=None
-        await self.send(cid,f'✅ Đã thêm {n} link mới'+(f' — {target}' if target else '')+f'. Tổng {total+n}/{MAX_LINKS}.'+(f'\nBỏ qua {skipped} link khác nền tảng.' if skipped else '')+'\nChọn danh sách trong Menu để xem trạng thái.')
+        total=self.db.execute('SELECT count(*) FROM post_links').fetchone()[0]
+        available=MAX_LINKS-total
+        new_links=[x for x in links if not self.db.execute('SELECT 1 FROM post_links WHERE url=?',(x[1],)).fetchone()]
+        if not new_links:
+            return await self.send(cid,'Các link này đã có trong danh sách.',reply_markup=self.back_menu())
+        if available<=0:
+            return await self.send(cid,'Danh sách đã đủ '+str(MAX_LINKS)+' link.',reply_markup=self.back_menu())
+        self.pending_links=new_links[:available]
+        received=self.pending_links[0][1] if len(self.pending_links)==1 else f'{len(self.pending_links)} link bài viết'
+        if len(new_links)>available:
+            received+=f' (giới hạn còn {available} link)'
+        return await self.note_prompt(cid,received,skipped)
     async def polling(self):
         offset=0
         while True:
