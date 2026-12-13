@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import html
+import json
 import logging
 import os
 import re
@@ -90,7 +91,16 @@ def classify(platform, expected, user, final_url, code, body):
         return str(el.get('content','')) if el else ''
     ogtitle=meta('og:title'); desc=meta('og:description') or meta('description')
     canonical=soup.find('link',rel='canonical')
-    canon=(canonical.get('href','') if canonical else '') or meta('og:url')
+    canon_urls=[canonical.get('href','') if canonical else '',meta('og:url')]
+    structured=[]
+    for script in soup.find_all('script',attrs={'type':'application/ld+json'},limit=30):
+        try: structured.append(json.loads(script.string or script.get_text()))
+        except (ValueError,TypeError): pass
+    public_articles=[]
+    for article in soup.find_all(['article','div'],attrs={'role':'article'},limit=20)+soup.find_all('article',limit=20):
+        for link in article.find_all('a',href=True,limit=100):
+            if same_post(urljoin(final_url,link['href']),final_url) and len(article.get_text(' ',strip=True))>=20:
+                public_articles.append(True); break
     for tag in soup(['script','style','noscript','template']): tag.decompose()
     visible=soup.get_text(' ',strip=True)[:120000]
     head=' '.join((title,ogtitle)).casefold()
@@ -105,21 +115,43 @@ def classify(platform, expected, user, final_url, code, body):
     resolved=bool(share and final and final[0]==platform and not final[2].startswith('share:'))
     if not exact and not resolved: return 'UNKNOWN','Chuyển hướng không xác định được bài viết'
     generic={'facebook','instagram','threads','log in','login','đăng nhập','facebook – log in or sign up','facebook - log in or sign up','instagram photos and videos','threads • instagram'}
-    if any(x in head for x in ('log in to','login to','đăng nhập để','log in or sign up','sign in to')) or (title.casefold().strip() in generic and not ogtitle and code==200):
-        return 'UNKNOWN','Trang yêu cầu đăng nhập hoặc không đủ dữ liệu'
+    login_title=any(x in head for x in ('log in to','login to','đăng nhập để','log in or sign up','sign in to'))
+    if login_title and not public_articles:
+        return 'UNKNOWN','Trang phản hồi có tiêu đề yêu cầu đăng nhập; chưa xác minh bài viết'
     missing=("this page isn't available","this page isn’t available","this content isn't available","this content isn’t available","sorry, this page isn't available","sorry, this page isn’t available","post not found","page not found","this post is unavailable","this post was deleted","this content is no longer available","trang này không khả dụng","nội dung này hiện không có","không tìm thấy bài viết","bài viết không khả dụng")
     if code in (404,410) or any(x in short_page for x in missing):
         return 'UNAVAILABLE',f'Link bài viết không khả dụng (HTTP {code}); không khẳng định đã bị xóa'
     private=('this account is private','this profile is private','this post is private','tài khoản này ở chế độ riêng tư','bài viết này ở chế độ riêng tư')
     if any(x in short_page for x in private):
         return 'PRIVATE','Có thông báo giới hạn quyền xem'
-    canonical_ok=bool(canon and same_post(urljoin(final_url,canon),final_url))
+    canonical_ok=any(u and same_post(urljoin(final_url,u),final_url) for u in canon_urls)
     title_ok=bool(ogtitle.strip() and ogtitle.casefold().strip() not in generic and not any(x in ogtitle.casefold() for x in ('log in','sign up','đăng nhập','not available','không khả dụng','not found')))
     media=bool(meta('og:image') or meta('og:video') or meta('og:video:url'))
     content_ok=bool(desc.strip() and not any(x in desc.casefold() for x in ('log in or sign up','đăng nhập để','create an account')))
-    if code==200 and final and not final[2].startswith('share:') and canonical_ok and title_ok and (media or content_ok):
-        return 'LIVE','Có metadata nhận dạng bài viết công khai'
-    return 'UNKNOWN','Không đủ dấu hiệu nhận dạng bài viết; có thể cần đăng nhập'
+    def public_object(obj,depth=0):
+        if depth>12: return False
+        if isinstance(obj,list): return any(public_object(x,depth+1) for x in obj[:100])
+        if not isinstance(obj,dict): return False
+        typ=obj.get('@type',[])
+        if isinstance(typ,str): typ=[typ]
+        post_types={'SocialMediaPosting','BlogPosting','Article','VideoObject','ImageObject','DiscussionForumPosting'}
+        def urls(v):
+            if isinstance(v,str): return [v]
+            if isinstance(v,dict): return [x for x in (v.get('@id'),v.get('url')) if isinstance(x,str)]
+            return []
+        refs=urls(obj.get('url'))+urls(obj.get('mainEntityOfPage'))+urls(obj.get('@id'))
+        matched=any(same_post(urljoin(final_url,u),final_url) for u in refs)
+        content=any(isinstance(obj.get(k),str) and obj[k].strip() for k in ('articleBody','text','description','headline','name','contentUrl'))
+        if isinstance(typ,list) and any(isinstance(t,str) and t.rsplit('/',1)[-1] in post_types for t in typ) and matched and content: return True
+        return any(public_object(obj[k],depth+1) for k in ('@graph','mainEntity','subjectOf','hasPart') if k in obj)
+    if code==200 and final and not final[2].startswith('share:'):
+        if public_articles:
+            return 'LIVE','Tìm thấy nội dung article và permalink bài viết khớp'
+        if any(public_object(obj) for obj in structured):
+            return 'LIVE','Tìm thấy dữ liệu công khai JSON-LD khớp bài viết'
+        if canonical_ok and title_ok and (media or content_ok):
+            return 'LIVE','Có metadata nhận dạng bài viết công khai'
+    return 'UNKNOWN',f'HTTP {code}; metadata khớp={int(canonical_ok)}, tiêu đề bài={int(title_ok)}, nội dung/media={int(content_ok or media)}. Chưa đủ dữ liệu công khai'
 
 class Monitor:
     def __init__(self):
