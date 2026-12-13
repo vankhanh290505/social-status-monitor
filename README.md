@@ -28,3 +28,7 @@ Dữ liệu bài viết được lưu trong bảng SQLite mới, giữ nguyên d
 ## Tùy chọn kiểm tra Facebook bằng trình duyệt
 
 Cài `pip install playwright`, đặt `BROWSER_CHECK=1` trong `.env`. Bot dùng Chromium có sẵn nếu tìm được trên PATH, hoặc chỉ định `CHROMIUM_PATH`. Nếu chưa có trình duyệt tương thích, cài `python -m playwright install chromium`. Bot sử dụng phiên công khai không đăng nhập, dừng khi bị giới hạn và không vượt CAPTCHA. Chế độ này chỉ dành cho Facebook, có thể mất lâu hơn chu kỳ 15 giây khi nhiều link. Xem bot.log để xác nhận khởi động Chromium. Chưa kiểm thử trực tiếp với Instabox.
+
+## Nhiều người dùng, dữ liệu riêng
+
+Giữ nguyên `OWNER_ID` của chủ bot ban đầu để giữ dữ liệu cũ. Thêm `OWNER_IDS=123456789,987654321` (các ID Telegram được phép dùng thêm, phân cách bằng dấu phẩy). Người mới nhắn `/start` để lấy ID, sau khi thêm ID và khởi động lại bot thì nhắn `/start` lần nữa. Mỗi người có database, danh sách, ghi chú, lịch sử, thông báo, trạng thái nhập liệu, chu kỳ và tạm dừng riêng; tối đa 30 link/người. Cùng một link có thể được thêm bởi hai người. Database chính giữ nguyên DB_PATH; người bổ sung dùng DB_PATH.user-ID.db. Không đổi OWNER_ID của dữ liệu cũ; xóa ID khỏi OWNER_IDS rồi khởi động lại để thu hồi quyền (không xóa dữ liệu). Các tiến trình kiểm tra dùng chung giới hạn truy cập và trình duyệt; nhiều link có thể làm chu kỳ thực tế dài hơn 15 giây. Chưa kiểm thử trực tiếp trên Instabox.
