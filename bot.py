@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sqlite3
+import uuid
 import shutil
 import time
 from datetime import datetime, timedelta, timezone
@@ -185,6 +186,11 @@ class Monitor:
             for col in ('deal_owner','remarks'):
                 if col not in cols:
                     self.db.execute('ALTER TABLE '+table+' ADD COLUMN '+col+" TEXT NOT NULL DEFAULT ''")
+        if 'delete_key' not in {row[1] for row in self.db.execute('PRAGMA table_info(post_links)')}:
+            self.db.execute("ALTER TABLE post_links ADD COLUMN delete_key TEXT NOT NULL DEFAULT ''")
+        for row in self.db.execute("SELECT url FROM post_links WHERE delete_key=''").fetchall():
+            self.db.execute('UPDATE post_links SET delete_key=? WHERE url=?',(uuid.uuid4().hex,row['url']))
+        self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS post_links_delete_key ON post_links(delete_key)')
         self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=asyncio.Lock(); self.pending_platform=None; self.pending_links=[]; self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
     def setting(self,k,default):
         row=self.db.execute('SELECT value FROM settings WHERE key=?',(k,)).fetchone(); return row[0] if row else default
@@ -326,7 +332,9 @@ class Monitor:
                 results=await asyncio.gather(*(self.fetch(r) for r in batch),return_exceptions=True)
                 for r,result in zip(batch,results):
                     if isinstance(result,Exception): result=('UNKNOWN','Lỗi kiểm tra nội bộ')
-                    self.record(r['url'],*result)
+                    current=self.db.execute('SELECT delete_key FROM post_links WHERE url=?',(r['url'],)).fetchone()
+                    if current and current['delete_key']==r['delete_key']:
+                        self.record(r['url'],*result)
             return len(rows)
     async def monitor_loop(self):
         while True:
@@ -345,13 +353,42 @@ class Monitor:
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
             await asyncio.sleep(3)
-    def listing(self,platform=None):
+    def list_rows(self,platform=None):
         if platform:
-            rows=self.db.execute('SELECT * FROM post_links WHERE platform=? ORDER BY url',(platform,)).fetchall()
-        else:
-            rows=self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
+            return self.db.execute('SELECT * FROM post_links WHERE platform=? ORDER BY url',(platform,)).fetchall()
+        return self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
+    def format_post(self,r,i):
+        return f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {LABELS[r["status"]]}\n⏰ Time: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '')
+    def listing(self,platform=None):
+        rows=self.list_rows(platform)
         if not rows: return 'Chưa có bài viết '+(platform or 'nào')+' trong danh sách.'
-        return '\n\n'.join(f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {LABELS[r["status"]]}\n⏰ Time: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '') for i,r in enumerate(rows,1))
+        return '\n\n'.join(self.format_post(r,i) for i,r in enumerate(rows,1))
+    async def send_list(self,cid,platform=None,page=0):
+        rows=self.list_rows(platform)
+        if not rows:
+            return await self.send(cid,'📋 DANH SÁCH '+(platform or 'BÀI VIẾT').upper()+'\n\nChưa có bài viết trong danh sách.',reply_markup=self.back_menu())
+        page_size=5
+        pages=(len(rows)+page_size-1)//page_size
+        page=max(0,min(page,pages-1))
+        code={'Facebook':'fb','Instagram':'ig','Threads':'th',None:'all'}[platform]
+        await self.send(cid,f'📋 DANH SÁCH {(platform or "BÀI VIẾT").upper()}\nTổng: {len(rows)} post — Trang {page+1}/{pages}')
+        for i,r in enumerate(rows[page*page_size:(page+1)*page_size],page*page_size+1):
+            keyboard={'inline_keyboard':[[{'text':'🗑 Xóa link này','callback_data':'delete:'+r['delete_key']}]]}
+            await self.send(cid,self.format_post(r,i),reply_markup=keyboard)
+        nav=[]
+        if page>0: nav.append({'text':'◀ Trang trước','callback_data':f'list:{code}:{page-1}'})
+        if page+1<pages: nav.append({'text':'Trang sau ▶','callback_data':f'list:{code}:{page+1}'})
+        keyboard=([nav] if nav else [])+[[{'text':'🔙 Menu chính','callback_data':'main_menu'}]]
+        await self.send(cid,'Chọn bài viết cần xóa hoặc quay lại Menu.',reply_markup={'inline_keyboard':keyboard})
+    def delete_link(self,url,key=None):
+        with self.db:
+            if key:
+                n=self.db.execute('DELETE FROM post_links WHERE url=? AND delete_key=?',(url,key)).rowcount
+            else:
+                n=self.db.execute('DELETE FROM post_links WHERE url=?',(url,)).rowcount
+            if n:
+                self.db.execute('UPDATE post_events SET sent=1 WHERE url=? AND sent=0',(url,))
+        return n
     def extract(self,s):
         raw=re.findall(r'(?<![\w.@/-])(?:(?:https?://)?(?:www\.|m\.|web\.)?(?:facebook\.com|instagram\.com|threads\.(?:net|com)|fb\.watch)/[^\s<>]+)',s,re.I)
         return list(dict.fromkeys(n for x in raw if (n:=normalize(x))))
@@ -385,7 +422,7 @@ class Monitor:
         with self.db:
             for platform,url,user in self.pending_links:
                 if total+len(added)>=MAX_LINKS: break
-                if self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username,note,deal_owner,remarks) VALUES (?,?,?,?,?,?)',(url,platform,user,name,deal_owner,remarks)).rowcount:
+                if self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username,note,deal_owner,remarks,delete_key) VALUES (?,?,?,?,?,?,?)',(url,platform,user,name,deal_owner,remarks,uuid.uuid4().hex)).rowcount:
                     added.append((platform,url))
         self.pending_links=[]; self.pending_platform=None; self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
         if not added:
@@ -402,8 +439,28 @@ class Monitor:
         if not OWNER or sender!=OWNER or str(chat.get('id',''))!=OWNER or chat.get('type')!='private':
             return
         await self.tg('answerCallbackQuery',callback_query_id=callback['id'])
-        if callback.get('data')=='main_menu':
-            await self.handle({'chat':chat,'text':'/start'})
+        data=callback.get('data','')
+        if data=='main_menu':
+            return await self.handle({'chat':chat,'text':'/start'})
+        if data.startswith('list:'):
+            parts=data.split(':')
+            codes={'fb':'Facebook','ig':'Instagram','th':'Threads','all':None}
+            if len(parts)==3 and parts[1] in codes and parts[2].isdigit():
+                return await self.send_list(OWNER,codes[parts[1]],int(parts[2]))
+            return
+        if data.startswith(('delete:','confirm_delete:')):
+            action,key=data.split(':',1)
+            if not re.fullmatch(r'[0-9a-f]{32}',key): return
+            row=self.db.execute('SELECT * FROM post_links WHERE delete_key=?',(key,)).fetchone()
+            if not row:
+                return await self.send(OWNER,'Link này đã được xóa hoặc không còn trong danh sách.',reply_markup=self.back_menu())
+            code={'Facebook':'fb','Instagram':'ig','Threads':'th'}[row['platform']]
+            back={'text':'📋 Quay lại danh sách','callback_data':f'list:{code}:0'}
+            if action=='delete':
+                keyboard={'inline_keyboard':[[{'text':'✅ Xác nhận xóa','callback_data':'confirm_delete:'+key}],[back]]}
+                return await self.send(OWNER,f'⚠️ XÁC NHẬN XÓA LINK\n\n👤 Tên: {row["note"] or "Chưa đặt tên"}\n🔗 {row["url"]}\n\nBot sẽ ngừng theo dõi link này. Lịch sử cũ vẫn được giữ.',reply_markup=keyboard)
+            n=self.delete_link(row['url'],key)
+            return await self.send(OWNER,'✅ Đã xóa link khỏi danh sách và ngừng theo dõi.' if n else 'Link không còn trong danh sách.',reply_markup={'inline_keyboard':[[back],[{'text':'🔙 Menu chính','callback_data':'main_menu'}]]})
     async def handle(self,msg):
         chat=msg.get('chat',{}); cid=str(chat.get('id','')); s=msg.get('text','').strip()
         if chat.get('type')!='private' or not s: return
@@ -430,7 +487,7 @@ class Monitor:
         if cmd in LIST_PLATFORMS:
             self.pending_platform=None; self.pending_links=[]
             p=LIST_PLATFORMS[cmd]
-            return await self.send(cid,'📋 DANH SÁCH '+p.upper()+'\n\n'+self.listing(p))
+            return await self.send_list(cid,p)
         if cmd in ADD_PLATFORMS:
             self.pending_links=[]; self.pending_platform=ADD_PLATFORMS[cmd]
             if not arg:
@@ -440,7 +497,7 @@ class Monitor:
         elif self.pending_links:
             return await self.save_pending(cid,s)
         if cmd=='/add' and not arg: return await self.add_prompt(cid)
-        if cmd=='/list': return await self.send(cid,self.listing())
+        if cmd=='/list': return await self.send_list(cid)
         if cmd=='/stats':
             counts={r[0]:r[1] for r in self.db.execute('SELECT status,count(*) FROM post_links GROUP BY status')}
             return await self.send(cid,'Tổng: '+str(sum(counts.values()))+'\n'+'\n'.join(f'{v}: {counts.get(k,0)}' for k,v in LABELS.items())+f'\nChu kỳ: {self.interval()} giây\n'+('Tạm dừng' if self.setting('paused','0')=='1' else 'Đang theo dõi'))
@@ -465,7 +522,7 @@ class Monitor:
             self.manual_task=asyncio.create_task(manual()); return
         if cmd=='/remove':
             n=0
-            for _,url,_ in self.extract(arg): n+=self.db.execute('DELETE FROM post_links WHERE url=?',(url,)).rowcount
+            for _,url,_ in self.extract(arg): n+=self.delete_link(url)
             self.db.commit(); return await self.send(cid,f'Đã xóa {n} link. Cú pháp: /remove https://...')
         if cmd.startswith('/') and cmd not in ADD_PLATFORMS and cmd!='/add':
             return await self.send(cid,'Lệnh không hợp lệ. Gửi /start hoặc /help.')
