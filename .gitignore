@@ -226,3 +226,8 @@ __marimo__/
 .env
 *.db
 *.db-*
+
+# Separate user databases and runtime log
+*.db
+*.db-*
+bot.log
