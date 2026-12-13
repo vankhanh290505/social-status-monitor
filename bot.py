@@ -223,6 +223,9 @@ class Monitor:
             raise RuntimeError('Database is bound to a different Telegram owner; keep the original OWNER_ID')
         if owner and not bound:
             self.db.execute("INSERT INTO settings(key,value) VALUES ('telegram_owner',?)",(owner,))
+        self.db.execute('''CREATE TABLE IF NOT EXISTS live_list_views(
+            delete_key TEXT PRIMARY KEY, message_id INTEGER NOT NULL,
+            position INTEGER NOT NULL, signature TEXT NOT NULL)''')
         self.db.commit()
         self.network=network if network is not None else {'cooldown':{},'next_request':0.0,'browser_lock':asyncio.Lock()}
         self.cooldown=self.network['cooldown']; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=self.network['browser_lock']; self.pending_platform=None; self.pending_links=[]; self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
@@ -448,6 +451,7 @@ class Monitor:
                     current=self.db.execute('SELECT delete_key FROM post_links WHERE url=?',(r['url'],)).fetchone()
                     if current and current['delete_key']==r['delete_key']:
                         self.record(r['url'],*result)
+                        LOG.info('Automatic check: %s observed=%s',r['platform'],result[0])
             return len(rows)
     async def monitor_loop(self):
         while True:
@@ -496,6 +500,39 @@ class Monitor:
         if r['observed']=='UNKNOWN' and r['reason'].startswith('Facebook: lỗi kỹ thuật'):
             latest='⚠️ TẠM KHÔNG TRUY CẬP (chưa xác nhận DIE)'
         return f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái hiện tại: {latest}\n📌 Xác nhận gần nhất: {LABELS[r["status"]]}\n⏰ Lần quét mới nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nLý do: {r["reason"] or "Chưa có kết quả"}' + (' (đang xác minh)' if r['candidate'] else '')
+    def list_signature(self,row):
+        return json.dumps([row['status'],row['observed'],row['candidate'],row['reason']],ensure_ascii=False)
+    async def refresh_lists(self):
+        # Edit only the newest list card for each post, when its displayed state changes.
+        while True:
+            delay=2
+            try:
+                rows=self.db.execute('''SELECT p.*,v.message_id AS live_message_id,
+                    v.position AS live_position,v.signature AS live_signature
+                    FROM post_links p JOIN live_list_views v ON p.delete_key=v.delete_key''').fetchall()
+                for row in rows:
+                    signature=self.list_signature(row)
+                    if signature==row['live_signature']: continue
+                    try:
+                        await self.tg('editMessageText',chat_id=int(self.owner),
+                            message_id=row['live_message_id'],
+                            text=self.format_post(row,row['live_position']),
+                            link_preview_options={'is_disabled':True},
+                            reply_markup={'inline_keyboard':[[{'text':'🗑 Xóa link này','callback_data':'delete:'+row['delete_key']}]]})
+                    except RuntimeError as exc:
+                        if str(exc)=='Telegram editMessageText HTTP 400':
+                            # Old/deleted or no longer editable message. A new /list registers a fresh card.
+                            self.db.execute('DELETE FROM live_list_views WHERE delete_key=? AND message_id=?',(row['delete_key'],row['live_message_id']))
+                            self.db.commit()
+                            continue
+                        raise
+                    self.db.execute('UPDATE live_list_views SET signature=? WHERE delete_key=? AND message_id=?',(signature,row['delete_key'],row['live_message_id']))
+                    self.db.commit()
+                    await asyncio.sleep(.2)
+            except Exception as exc:
+                LOG.warning('Live list refresh: %s',type(exc).__name__)
+                delay=30
+            await asyncio.sleep(delay)
     def listing(self,platform=None):
         rows=self.list_rows(platform)
         if not rows: return 'Chưa có bài viết '+(platform or 'nào')+' trong danh sách.'
@@ -511,7 +548,10 @@ class Monitor:
         await self.send(cid,f'📋 DANH SÁCH {(platform or "BÀI VIẾT").upper()}\nTổng: {len(rows)} post — Trang {page+1}/{pages}')
         for i,r in enumerate(rows[page*page_size:(page+1)*page_size],page*page_size+1):
             keyboard={'inline_keyboard':[[{'text':'🗑 Xóa link này','callback_data':'delete:'+r['delete_key']}]]}
-            await self.send(cid,self.format_post(r,i),reply_markup=keyboard)
+            sent=await self.send(cid,self.format_post(r,i),reply_markup=keyboard)
+            if sent and sent.get('message_id'):
+                self.db.execute('INSERT OR REPLACE INTO live_list_views(delete_key,message_id,position,signature) VALUES (?,?,?,?)',(r['delete_key'],sent['message_id'],i,self.list_signature(r)))
+                self.db.commit()
         nav=[]
         if page>0: nav.append({'text':'◀ Trang trước','callback_data':f'list:{code}:{page-1}'})
         if page+1<pages: nav.append({'text':'Trang sau ▶','callback_data':f'list:{code}:{page+1}'})
@@ -524,6 +564,7 @@ class Monitor:
             else:
                 n=self.db.execute('DELETE FROM post_links WHERE url=?',(url,)).rowcount
             if n:
+                self.db.execute('DELETE FROM live_list_views WHERE delete_key NOT IN (SELECT delete_key FROM post_links)')
                 self.db.execute('UPDATE post_events SET sent=1 WHERE url=? AND sent=0',(url,))
         return n
     def extract(self,s):
@@ -744,7 +785,7 @@ class Monitor:
             LOG.info('Bot connected. Authorized users: %d',len(users))
             async def serve(browser=None):
                 for worker in workers: worker.browser=browser
-                await asyncio.gather(self.polling(users),*(w.monitor_loop() for w in workers),*(w.outbox() for w in workers))
+                await asyncio.gather(self.polling(users),*(w.monitor_loop() for w in workers),*(w.outbox() for w in workers),*(w.refresh_lists() for w in workers))
             if not BROWSER_CHECK:
                 await serve()
                 return
