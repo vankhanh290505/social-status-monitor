@@ -19,8 +19,8 @@ Không theo dõi trang cá nhân. Link share cần chuyển hướng hợp lệ 
 
 ## Lệnh
 
-`/start`, `/add`, `/list`, `/check`, `/remove`, `/interval`, `/history`, `/pause`, `/resume`, `/stats`.
+`/start`, `/add`, `/list`, `/check`, `/remove`, `/interval 15`, `/history`, `/pause`, `/resume`, `/stats`.
 
-Bot xác nhận sau hai quan sát liên tiếp. UNKNOWN không ghi đè trạng thái đã xác nhận. DIE chỉ có nghĩa link không khả dụng từ môi trường kiểm tra, không khẳng định bài đã bị xóa. LIVE dựa trên metadata bài viết công khai, không bảo đảm mọi người đều xem được. Chu kỳ mặc định 60 giây, tối đa 30 link; có thể trễ. Khi nhận 403/429, tạm dừng truy cập nền tảng tối thiểu 5 phút. Chỉ theo dõi bài của bạn hoặc bài bạn được phép theo dõi.
+Bot xác nhận sau hai quan sát liên tiếp. UNKNOWN không ghi đè trạng thái đã xác nhận. DIE chỉ có nghĩa link không khả dụng từ môi trường kiểm tra, không khẳng định bài đã bị xóa. LIVE dựa trên metadata bài viết công khai, không bảo đảm mọi người đều xem được. Chu kỳ mặc định 15 giây, tối đa 30 link; có thể trễ. Khi nhận 403/429, tạm dừng truy cập nền tảng tối thiểu 5 phút. Chỉ theo dõi bài của bạn hoặc bài bạn được phép theo dõi.
 
 Dữ liệu bài viết được lưu trong bảng SQLite mới, giữ nguyên danh sách và lịch sử trang cá nhân cũ trong database. Không cần xóa `.env` hoặc `monitor.db` khi cập nhật. Instabox cần chạy nền và có lưu trữ bền vững. Không chạy hai tiến trình cùng token. Chưa kiểm thử trực tiếp trên Instabox và các nền tảng.
