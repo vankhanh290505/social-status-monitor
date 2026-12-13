@@ -17,7 +17,7 @@ load_dotenv()
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 OWNER = os.getenv('OWNER_ID', '').strip()
 DB = os.getenv('DB_PATH', 'monitor.db')
-DEFAULT_INTERVAL = max(60, int(os.getenv('CHECK_INTERVAL', '60')))
+DEFAULT_INTERVAL = max(15, min(3600, int(os.getenv('CHECK_INTERVAL', '15'))))
 MAX_LINKS = 30
 TZ = timezone(timedelta(hours=7))
 LOG = logging.getLogger('monitor')
@@ -134,7 +134,7 @@ class Monitor:
         row=self.db.execute('SELECT value FROM settings WHERE key=?',(k,)).fetchone(); return row[0] if row else default
     def put(self,k,v):
         self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(k,str(v))); self.db.commit()
-    def interval(self): return int(self.setting('interval',DEFAULT_INTERVAL))
+    def interval(self): return max(15, min(3600, int(self.setting('interval',DEFAULT_INTERVAL))))
     async def tg(self,method,**data):
         async with self.http.post('https://api.telegram.org/bot'+TOKEN+'/'+method,json=data,timeout=aiohttp.ClientTimeout(total=40)) as r:
             obj=await r.json(content_type=None)
@@ -187,7 +187,7 @@ class Monitor:
             if streak>=2:
                 new=result; candidate=''; streak=0
                 if old!='UNKNOWN': self.db.execute('INSERT INTO post_events(url,old,new,reason,at) VALUES (?,?,?,?,?)',(url,old,new,reason,now))
-        delay= self.interval() if not candidate else max(30,min(self.interval(),60))
+        delay= self.interval() if not candidate else max(15,min(self.interval(),60))
         self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,url)); self.db.commit()
     async def cycle(self,force=False):
         async with self.check_lock:
@@ -204,7 +204,7 @@ class Monitor:
             try:
                 if OWNER and self.setting('paused','0')!='1': await self.cycle()
             except Exception as exc: LOG.warning('Monitor: %s',type(exc).__name__)
-            try: await asyncio.wait_for(self.wake.wait(),timeout=5)
+            try: await asyncio.wait_for(self.wake.wait(),timeout=1)
             except asyncio.TimeoutError: pass
             self.wake.clear()
     async def outbox(self):
@@ -232,7 +232,7 @@ class Monitor:
             return
         if cid!=OWNER: return
         if cmd in ('/start','/help'):
-            return await self.send(cid,'SOCIAL POST MONITOR\nGửi link bài viết hoặc /add + link để thêm.\n/list — danh sách\n/check — kiểm tra ngay\n/remove + link — xóa\n/interval 60 — đặt chu kỳ (60–3600 giây)\n/history — lịch sử\n/pause — dừng\n/resume — tiếp tục\n/stats — thống kê\nChỉ báo thay đổi sau 2 lần xác minh. DIE nghĩa là link không khả dụng, không khẳng định bài viết bị xóa.')
+            return await self.send(cid,'SOCIAL POST MONITOR\nGửi link bài viết hoặc /add + link để thêm.\n/list — danh sách\n/check — kiểm tra ngay\n/remove + link — xóa\n/interval 15 — đặt chu kỳ (15–3600 giây)\n/history — lịch sử\n/pause — dừng\n/resume — tiếp tục\n/stats — thống kê\nChỉ báo thay đổi sau 2 lần xác minh. DIE nghĩa là link không khả dụng, không khẳng định bài viết bị xóa.')
         if cmd=='/list': return await self.send(cid,self.listing())
         if cmd=='/stats':
             counts={r[0]:r[1] for r in self.db.execute('SELECT status,count(*) FROM post_links GROUP BY status')}
@@ -241,7 +241,7 @@ class Monitor:
             rows=self.db.execute('SELECT * FROM post_events ORDER BY id DESC LIMIT 20').fetchall()
             return await self.send(cid,'\n\n'.join(f'{stamp(r["at"])}\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}' for r in rows) or 'Chưa có thay đổi.')
         if cmd=='/interval':
-            if not arg.isdigit() or not 60<=int(arg)<=3600: return await self.send(cid,'Ví dụ: /interval 120 (60–3600 giây).')
+            if not arg.isdigit() or not 15<=int(arg)<=3600: return await self.send(cid,'Ví dụ: /interval 15 (15–3600 giây).')
             self.put('interval',int(arg)); self.db.execute('UPDATE post_links SET due=? WHERE candidate=""',(time.time()+int(arg),)); self.db.commit(); self.wake.set()
             return await self.send(cid,'Đã đặt chu kỳ '+arg+' giây.')
         if cmd in ('/pause','/resume'):
