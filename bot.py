@@ -316,7 +316,12 @@ class Monitor:
                     matched=same_post(final_url,request_url) or bool(original and original[2].startswith('share:') and final and final[0]==platform and not final[2].startswith('share:'))
                     is_video=facebook_video_link(url) or facebook_video_link(final_url)
                     if facebook_technical_error(visible):
-                        return 'UNKNOWN','Facebook: lỗi kỹ thuật — trang hiện không hiển thị, yêu cầu tải lại. Chưa đủ căn cứ kết luận DIE.'
+                        error_headings={"trang này hiện không hiển thị","trang này hiện không khả dụng","this page isn't available right now","this page is not available right now","this page isn't available at the moment","this page isn't available"}
+                        reload_actions={"tải lại trang","reload page","reload this page","refresh page","refresh this page","try again"}
+                        loaded_video=any(v['ready']>=2 and v['width']>0 and v['height']>0 and not v['error'] for v in data['videos'])
+                        if matched and lines & error_headings and lines & reload_actions and not loaded_video and not data['articles']:
+                            return 'UNAVAILABLE','Facebook: trang không hiển thị, không truy cập được (màn hình lỗi kỹ thuật); không khẳng định bài đã bị xóa.'
+                        return 'UNKNOWN','Facebook: lỗi kỹ thuật — chưa xác minh đúng màn hình lỗi của bài viết đích.'
                     if matched:
                         missing={"this content isn't available right now","this content isn’t available right now","this content isn't available","this content isn’t available","this page isn't available","this page isn’t available","bài viết không khả dụng","nội dung này hiện không có","nội dung này hiện không khả dụng"}
                         if is_video:
@@ -424,7 +429,7 @@ class Monitor:
         else:
             streak=streak+1 if candidate==result else 1; candidate=result
             # Establish the first known status immediately; later changes need two observations.
-            if old=='UNKNOWN' or streak>=2:
+            if streak>=2 or (old=='UNKNOWN' and not reason.startswith('Facebook: trang không hiển thị, không truy cập được')):
                 new=result; candidate=''; streak=0
                 self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,old,new,reason,now,row['note'],row['deal_owner'],row['remarks']))
                 initial_reported=1
@@ -486,6 +491,8 @@ class Monitor:
         return self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
     def format_post(self,r,i):
         latest=LABELS[r['observed']] if r['checked'] else '⚪ CHỜ KIỂM TRA'
+        if r['candidate']=='UNAVAILABLE' and r['status']!='UNAVAILABLE':
+            latest='⚠️ KHÔNG TRUY CẬP — đang xác minh DIE'
         if r['observed']=='UNKNOWN' and r['reason'].startswith('Facebook: lỗi kỹ thuật'):
             latest='⚠️ TẠM KHÔNG TRUY CẬP (chưa xác nhận DIE)'
         return f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái hiện tại: {latest}\n📌 Xác nhận gần nhất: {LABELS[r["status"]]}\n⏰ Lần quét mới nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nLý do: {r["reason"] or "Chưa có kết quả"}' + (' (đang xác minh)' if r['candidate'] else '')
