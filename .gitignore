@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Monitor secrets and local database
+.env
+*.db
+*.db-*
