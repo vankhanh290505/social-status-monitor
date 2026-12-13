@@ -32,7 +32,7 @@ HOSTS = {'facebook.com':'Facebook','www.facebook.com':'Facebook','m.facebook.com
          'threads.net':'Threads','www.threads.net':'Threads','threads.com':'Threads','www.threads.com':'Threads'}
 CANON = {'Facebook':'www.facebook.com','Instagram':'www.instagram.com','Threads':'www.threads.com'}
 RESERVED = {'p','reel','reels','stories','explore','accounts','login','checkpoint','challenge','share','watch','groups','pages','events','marketplace','help','privacy','settings','search','about','home','feed','notifications','direct','oauth','intent','t','post','photo','photos','video','videos','plugins','l.php','login.php','recover','recover.php','dialog','policies'}
-LABELS = {'LIVE':'🟢 LIVE','PRIVATE':'🔒 PRIVATE','UNAVAILABLE':'🔴 DIE / LINK KHÔNG KHẢ DỤNG','UNKNOWN':'⚪ CHƯA XÁC ĐỊNH'}
+LABELS = {'LIVE':'🟢 LIVE','PRIVATE':'🔒 PRIVATE','UNAVAILABLE':'🔴 DIE','UNKNOWN':'⚪ CHƯA XÁC ĐỊNH'}
 
 MENU_COMMANDS = [
     {'command':'start','description':'🏠 Bảng điều khiển'},
