@@ -261,6 +261,7 @@ class Monitor:
                     delay=max(300,int(retry)) if retry and retry.isdigit() else 300
                     self.cooldown[platform]=time.monotonic()+delay
                     return 'UNKNOWN',f'HTTP {code}: tạm ngừng kiểm tra nền tảng'
+                last_reason='Chưa nhận được trang bài viết'
                 for attempt in range(5):
                     if throttled:
                         self.cooldown[platform]=time.monotonic()+300
@@ -290,7 +291,7 @@ class Monitor:
                         ogType: document.querySelector('meta[property="og:type"]')?.content || ''
                     })""")
                     visible=data['text']; lower=visible.casefold(); title=data['title'].strip()
-                    lines={x.strip().casefold() for x in visible.splitlines() if x.strip()}
+                    lines={re.sub(r'\s+',' ',x.strip().casefold()).rstrip('.!').replace('’',"'") for x in visible.splitlines() if x.strip()}
                     if any(x in lower for x in ('confirm you are human','verify you are human','security check required','checking your browser','too many requests','temporarily blocked','captcha')):
                         self.cooldown[platform]=time.monotonic()+300
                         return 'UNKNOWN','Trang yêu cầu xác minh; tạm ngừng kiểm tra'
@@ -300,9 +301,12 @@ class Monitor:
                         missing={"this content isn't available right now","this content isn’t available right now","this content isn't available","this content isn’t available","this page isn't available","this page isn’t available","bài viết không khả dụng","nội dung này hiện không có","nội dung này hiện không khả dụng"}
                         if is_video:
                             missing.update({"this video isn't available","this video isn’t available","this video is unavailable","this reel isn't available","this reel isn’t available","this reel is unavailable","video unavailable","reel unavailable","video này không khả dụng","thước phim này không khả dụng"})
+                        missing={x.replace('’',"'") for x in missing}
+                        if is_video:
+                            missing.update({"this video is no longer available","this reel is no longer available","this video is not available","this reel is not available","sorry, this video isn't available","sorry, this reel isn't available","this video isn't available right now","this reel isn't available right now","video not available","reel not available","video không còn khả dụng","video này không còn khả dụng","thước phim này không còn khả dụng"})
                         error_nav=bool(lines & {'go to feed','go back','visit help center','quay lại','đi tới bảng feed','truy cập trung tâm trợ giúp'})
                         if (lines & missing and (error_nav or title.casefold()=='facebook' or (is_video and not data['videos']))) or code in (404,410):
-                            return 'UNAVAILABLE','Trình duyệt: Facebook báo nội dung không khả dụng'
+                            return 'UNAVAILABLE','Trình duyệt: Facebook báo nội dung không khả dụng'+(' — '+sorted(lines & missing)[0] if lines & missing else f' (HTTP {code})')
                         def post_controls(text):
                             ls={x.strip().casefold() for x in text.splitlines() if x.strip()}
                             actions=bool(ls & {'like','thích'}) and bool(ls & {'comment','bình luận'})
@@ -319,9 +323,16 @@ class Monitor:
                                     return 'LIVE','Trình duyệt: video đã tải và metadata khớp link'
                             if any(post_controls(a) for a in data['articles']) or (named_title and post_controls(visible)):
                                 return 'LIVE','Trình duyệt: thấy bài viết, thời gian đăng và Like/Comment'
+                    if not matched:
+                        last_reason='Chuyển hướng không khớp bài viết đích'
+                    elif final and final[2].startswith('share:'):
+                        last_reason='Link share chưa chuyển tới link bài viết đích'
+                    elif is_video:
+                        last_reason=f'HTTP {code}; video hiển thị: {len(data["videos"])}; chưa có đủ dấu hiệu video đích khả dụng hoặc thông báo không khả dụng'
+                    else:
+                        last_reason=f'HTTP {code}; chưa có dấu hiệu LIVE/DIE đủ rõ'
                     if attempt<4: await asyncio.sleep(1)
-                if facebook_video_link(url): return 'UNKNOWN','Trình duyệt: Reel/Video chưa tải được hình ảnh hoặc chưa xác minh được link đích'
-                return 'UNKNOWN','Trình duyệt: chưa thấy dấu hiệu LIVE/DIE đủ rõ'
+                return 'UNKNOWN','Trình duyệt: '+last_reason
             except Exception as exc:
                 LOG.warning('Browser check: %s',type(exc).__name__)
                 return 'UNKNOWN','Lỗi trình duyệt hoặc hết thời gian chờ'
