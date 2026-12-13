@@ -102,6 +102,13 @@ def facebook_video_link(url):
     return (parts[0] in ('reel','watch','video.php') or 'videos' in parts
             or parts[:2] in (['share','r'],['share','v']) or p.hostname=='fb.watch')
 
+def facebook_technical_error(visible):
+    text=re.sub(r'\s+',' ',visible.casefold().replace('’',"'")).strip()
+    technical=("lỗi kỹ thuật","lỗi kĩ thuật","technical error","technical issue","technical problem")
+    reload=("tải lại trang","thử tải lại","reload this page","reload page","refresh this page","try reloading","try refreshing")
+    headings=("trang này hiện không hiển thị","trang này hiện không khả dụng","this page isn't available right now","this page is not available right now","this page isn't available at the moment")
+    return any(x in text for x in technical) and (any(x in text for x in reload) or any(x in text for x in headings))
+
 def same_post(url, expected):
     a,b=normalize(url),normalize(expected)
     return bool(a and b and a[0]==b[0] and (a[1]==b[1] or (not a[2].startswith('share:') and a[2]==b[2])))
@@ -308,6 +315,8 @@ class Monitor:
                         return 'UNKNOWN','Trang yêu cầu xác minh; tạm ngừng kiểm tra'
                     matched=same_post(final_url,request_url) or bool(original and original[2].startswith('share:') and final and final[0]==platform and not final[2].startswith('share:'))
                     is_video=facebook_video_link(url) or facebook_video_link(final_url)
+                    if facebook_technical_error(visible):
+                        return 'UNKNOWN','Facebook: lỗi kỹ thuật — trang hiện không hiển thị, yêu cầu tải lại. Chưa đủ căn cứ kết luận DIE.'
                     if matched:
                         missing={"this content isn't available right now","this content isn’t available right now","this content isn't available","this content isn’t available","this page isn't available","this page isn’t available","bài viết không khả dụng","nội dung này hiện không có","nội dung này hiện không khả dụng"}
                         if is_video:
@@ -402,6 +411,8 @@ class Monitor:
         now=time.time(); old=row['status']; candidate=row['candidate']; streak=row['streak']; new=old
         initial_reported=row['initial_reported']
         unknown_streak=row['unknown_streak']+1 if result=='UNKNOWN' else 0
+        if result=='UNKNOWN' and reason.startswith('Facebook: lỗi kỹ thuật') and not row['reason'].startswith('Facebook: lỗi kỹ thuật'):
+            unknown_streak=1
         if result=='UNKNOWN':
             candidate=''; streak=0
             if old=='UNKNOWN' and not initial_reported:
@@ -451,6 +462,9 @@ class Monitor:
                         if r['old']!='UNKNOWN' and r['new']=='UNKNOWN':
                             heading='⚠️ KHÔNG CÒN XÁC MINH ĐƯỢC BÀI VIẾT'
                             status='⚪ CHƯA XÁC ĐỊNH (trạng thái xác nhận gần nhất: '+LABELS[r['old']]+')'
+                            if 'Facebook: lỗi kỹ thuật' in r['reason']:
+                                heading='⚠️ TẠM KHÔNG TRUY CẬP ĐƯỢC BÀI VIẾT'
+                                status='⚠️ LỖI KỸ THUẬT — chưa xác nhận DIE'
                         message=f'{heading}\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {status}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}'
                         edited=False
                         if r['old']=='UNKNOWN':
@@ -471,7 +485,10 @@ class Monitor:
             return self.db.execute('SELECT * FROM post_links WHERE platform=? ORDER BY url',(platform,)).fetchall()
         return self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
     def format_post(self,r,i):
-        return f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái xác nhận gần nhất: {LABELS[r["status"]]}\n⏰ Lần quét mới nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '')
+        latest=LABELS[r['observed']] if r['checked'] else '⚪ CHỜ KIỂM TRA'
+        if r['observed']=='UNKNOWN' and r['reason'].startswith('Facebook: lỗi kỹ thuật'):
+            latest='⚠️ TẠM KHÔNG TRUY CẬP (chưa xác nhận DIE)'
+        return f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái hiện tại: {latest}\n📌 Xác nhận gần nhất: {LABELS[r["status"]]}\n⏰ Lần quét mới nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nLý do: {r["reason"] or "Chưa có kết quả"}' + (' (đang xác minh)' if r['candidate'] else '')
     def listing(self,platform=None):
         rows=self.list_rows(platform)
         if not rows: return 'Chưa có bài viết '+(platform or 'nào')+' trong danh sách.'
