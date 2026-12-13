@@ -203,6 +203,8 @@ class Monitor:
         self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS post_links_delete_key ON post_links(delete_key)')
         if 'initial_reported' not in {row[1] for row in self.db.execute('PRAGMA table_info(post_links)')}:
             self.db.execute('ALTER TABLE post_links ADD COLUMN initial_reported INTEGER NOT NULL DEFAULT 0')
+        if 'confirmation_message_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(post_links)')}:
+            self.db.execute('ALTER TABLE post_links ADD COLUMN confirmation_message_id INTEGER NOT NULL DEFAULT 0')
         bound=self.db.execute("SELECT value FROM settings WHERE key='telegram_owner'").fetchone()
         if owner and bound and bound[0]!=owner:
             self.db.close()
@@ -224,14 +226,17 @@ class Monitor:
             return obj['result']
     async def send(self,chat,msg,reply_markup=None,parse_mode=None):
         # Split by line to stay under Telegram's message length limit.
+        first_message=None
         while msg:
             i=len(msg) if len(msg)<=3800 else msg.rfind('\n',0,3800)
             if i<=0: i=3800
             extra={'reply_markup':reply_markup} if reply_markup else {}
             if parse_mode: extra['parse_mode']=parse_mode
-            await self.tg('sendMessage',chat_id=int(chat),text=msg[:i],link_preview_options={'is_disabled':True},**extra)
+            sent=await self.tg('sendMessage',chat_id=int(chat),text=msg[:i],link_preview_options={'is_disabled':True},**extra)
+            if first_message is None: first_message=sent
             reply_markup=None
             msg=msg[i:].lstrip('\n')
+        return first_message
     async def browser_fetch(self,row):
         platform,url=row['platform'],row['url']
         if not self.browser:
@@ -370,16 +375,22 @@ class Monitor:
                 new=result; candidate=''; streak=0
                 self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,old,new,reason,now,row['note'],row['deal_owner'],row['remarks']))
                 initial_reported=1
+        if old=='UNKNOWN' and new=='UNKNOWN' and candidate and not initial_reported:
+            pending_reason=f'Lần 1: {LABELS[result]} — đang xác minh lần 2. {reason}'
+            self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,'UNKNOWN','UNKNOWN',pending_reason,now,row['note'],row['deal_owner'],row['remarks']))
+            initial_reported=1
         delay= self.interval() if not candidate else max(15,min(self.interval(),60))
         self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=?,initial_reported=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,initial_reported,url)); self.db.commit()
     async def cycle(self,force=False):
         async with self.check_lock:
-            rows=self.db.execute('SELECT * FROM post_links '+('' if force else 'WHERE due<=? ')+'ORDER BY due',() if force else (time.time(),)).fetchall()
+            rows=self.db.execute('SELECT * FROM post_links '+('' if force else 'WHERE due<=? ')+'ORDER BY CASE WHEN checked=0 THEN 0 ELSE 1 END, due',() if force else (time.time(),)).fetchall()
             for i in range(0,len(rows),3):
                 batch=rows[i:i+3]
                 results=await asyncio.gather(*(self.fetch(r) for r in batch),return_exceptions=True)
                 for r,result in zip(batch,results):
-                    if isinstance(result,Exception): result=('UNKNOWN','Lỗi kiểm tra nội bộ')
+                    if isinstance(result,Exception):
+                        LOG.warning('Post check failed: %s',type(result).__name__)
+                        result=('UNKNOWN','Lỗi kiểm tra nội bộ: '+type(result).__name__)
                     current=self.db.execute('SELECT delete_key FROM post_links WHERE url=?',(r['url'],)).fetchone()
                     if current and current['delete_key']==r['delete_key']:
                         self.record(r['url'],*result)
@@ -399,7 +410,18 @@ class Monitor:
                     for r in self.db.execute('SELECT * FROM post_events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
                         heading='🔍 KẾT QUẢ KIỂM TRA BÀI VIẾT' if r['old']=='UNKNOWN' else '🔔 BÀI VIẾT ĐỔI TRẠNG THÁI'
                         status=LABELS[r['new']] if r['old']=='UNKNOWN' else f'{LABELS[r["old"]]} → {LABELS[r["new"]]}'
-                        await self.send(self.owner,f'{heading}\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {status}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}')
+                        message=f'{heading}\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {status}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}'
+                        edited=False
+                        if r['old']=='UNKNOWN':
+                            post=self.db.execute('SELECT confirmation_message_id FROM post_links WHERE url=?',(r['url'],)).fetchone()
+                            if post and post['confirmation_message_id']:
+                                try:
+                                    await self.tg('editMessageText',chat_id=int(self.owner),message_id=post['confirmation_message_id'],text=message,link_preview_options={'is_disabled':True},reply_markup=self.back_menu())
+                                    edited=True
+                                except Exception as exc:
+                                    LOG.info('Initial message edit: %s',type(exc).__name__)
+                        if not edited or r['new']!='UNKNOWN':
+                            await self.send(self.owner,message)
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
             await asyncio.sleep(3)
@@ -477,11 +499,14 @@ class Monitor:
         self.pending_links=[]; self.pending_platform=None; self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
         if not added:
             return await self.send(cid,'Không có link mới hoặc đã đạt giới hạn.',reply_markup=self.back_menu())
-        self.wake.set()
         heading='✅ ĐÃ THÊM POST THÀNH CÔNG\n━━━━━━━━━━━━━━━━━━'
         for platform,url in added:
             msg=f'{heading}\n🔗 Link: {url}\n🌐 Nền tảng: {platform}\n👤 Tên: {name}\n🤝 Kèo của: {deal_owner or "Không có"}\n📝 Ghi chú: {remarks or "Không có"}\n📊 Trạng thái: ⚪ CHỜ KIỂM TRA\n⏰ Time: {stamp()} (lúc thêm)\n🔔 Đã thêm vào danh sách theo dõi. Bot sẽ gửi kết quả kiểm tra qua tin nhắn tiếp theo.'
-            await self.send(cid,msg,reply_markup=self.back_menu())
+            sent=await self.send(cid,msg,reply_markup=self.back_menu())
+            if sent and sent.get('message_id'):
+                self.db.execute('UPDATE post_links SET confirmation_message_id=? WHERE url=?',(sent['message_id'],url))
+                self.db.commit()
+        self.wake.set()
     async def handle_callback(self,callback):
         msg=callback.get('message') or {}
         chat=msg.get('chat') or {}
