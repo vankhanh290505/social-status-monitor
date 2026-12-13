@@ -584,7 +584,7 @@ class Monitor:
                                 await self.send(cid,'ID Telegram của bạn: '+cid+'\nBạn chưa được cấp quyền. Gửi ID này cho người quản trị bot.')
                     except Exception as exc: LOG.warning('Command: %s',type(exc).__name__)
             except Exception as exc:
-                LOG.warning('Telegram polling: %s',type(exc).__name__); await asyncio.sleep(5)
+                LOG.warning('Telegram polling: %s',str(exc) if isinstance(exc,RuntimeError) and str(exc).startswith('Telegram getUpdates HTTP ') else type(exc).__name__); await asyncio.sleep(5)
     async def run(self):
         # One Telegram poller, independent database and conversation state per allowed ID.
         users={self.owner:self} if self.owner else {}
@@ -594,7 +594,13 @@ class Monitor:
         workers=list(users.values())
         async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as self.http:
             for worker in workers: worker.http=self.http
-            await self.tg('getMe')
+            while True:
+                try:
+                    await self.tg('getMe')
+                    break
+                except (aiohttp.ClientError,asyncio.TimeoutError) as exc:
+                    LOG.warning('Telegram connection failed: %s; retrying',type(exc).__name__)
+                    await asyncio.sleep(10)
             try:
                 await self.tg('setMyCommands',commands=MENU_COMMANDS)
                 LOG.info('Telegram command menu registered')
@@ -613,26 +619,25 @@ class Monitor:
             if not BROWSER_CHECK:
                 await serve()
                 return
-            try:
-                from playwright.async_api import async_playwright
-            except ImportError:
-                LOG.warning('Browser mode requires playwright: pip install playwright')
-                await serve()
-                return
-            async with async_playwright() as pw:
-                executable=os.getenv('CHROMIUM_PATH') or shutil.which('chromium') or shutil.which('chromium-browser') or shutil.which('google-chrome')
-                browser=None
+            # Start Telegram immediately; browser startup must not prevent /start.
+            async def browser_service():
                 try:
-                    options={'headless':True}
-                    if executable: options['executable_path']=executable
-                    browser=await pw.chromium.launch(**options)
-                    LOG.info('Facebook public browser mode enabled')
+                    from playwright.async_api import async_playwright
+                    async with async_playwright() as pw:
+                        executable=os.getenv('CHROMIUM_PATH') or shutil.which('chromium') or shutil.which('chromium-browser') or shutil.which('google-chrome')
+                        options={'headless':True,'timeout':30000}
+                        if executable: options['executable_path']=executable
+                        browser=await pw.chromium.launch(**options)
+                        for worker in workers: worker.browser=browser
+                        LOG.info('Facebook public browser mode enabled')
+                        try:
+                            await asyncio.Future()
+                        finally:
+                            for worker in workers: worker.browser=None
+                            with contextlib.suppress(Exception): await browser.close()
                 except Exception as exc:
-                    LOG.warning('Chromium unavailable: %s',type(exc).__name__)
-                try:
-                    await serve(browser)
-                finally:
-                    if browser: await browser.close()
+                    LOG.warning('Browser startup failed: %s; Telegram remains available',type(exc).__name__)
+            await asyncio.gather(serve(),browser_service())
 
 if __name__=='__main__':
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
@@ -641,4 +646,6 @@ if __name__=='__main__':
         raise SystemExit('OWNER_ID and OWNER_IDS must contain positive numeric Telegram private chat IDs.')
     if EXTRA_OWNERS and not OWNER:
         raise SystemExit('Keep your original OWNER_ID when adding OWNER_IDS.')
-    asyncio.run(Monitor(OWNER,DB).run())
+    async def main():
+        await Monitor(OWNER,DB).run()
+    asyncio.run(main())
