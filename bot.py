@@ -187,12 +187,13 @@ class Monitor:
             obj=await r.json(content_type=None)
             if not obj.get('ok'): raise RuntimeError('Telegram '+method+' HTTP '+str(r.status))
             return obj['result']
-    async def send(self,chat,msg,reply_markup=None):
+    async def send(self,chat,msg,reply_markup=None,parse_mode=None):
         # Split by line to stay under Telegram's message length limit.
         while msg:
             i=len(msg) if len(msg)<=3800 else msg.rfind('\n',0,3800)
             if i<=0: i=3800
             extra={'reply_markup':reply_markup} if reply_markup else {}
+            if parse_mode: extra['parse_mode']=parse_mode
             await self.tg('sendMessage',chat_id=int(chat),text=msg[:i],link_preview_options={'is_disabled':True},**extra)
             reply_markup=None
             msg=msg[i:].lstrip('\n')
@@ -345,6 +346,19 @@ class Monitor:
     def extract(self,s):
         raw=re.findall(r'(?<![\w.@/-])(?:(?:https?://)?(?:www\.|m\.|web\.)?(?:facebook\.com|instagram\.com|threads\.(?:net|com)|fb\.watch)/[^\s<>]+)',s,re.I)
         return list(dict.fromkeys(n for x in raw if (n:=normalize(x))))
+    async def add_prompt(self,cid,platform=None):
+        label=platform or 'Facebook/Instagram/Threads'
+        back={'inline_keyboard':[[{'text':'🔙 Menu chính','callback_data':'main_menu'}]]}
+        await self.send(cid,'<b>➕ THÊM POST MỚI</b>\n━━━━━━━━━━━━━━━━━━\n\nVui lòng gửi Post '+label+'.\n\n<i>👇 Hoặc bấm nút bên dưới để quay lại.</i>',reply_markup=back,parse_mode='HTML')
+    async def handle_callback(self,callback):
+        msg=callback.get('message') or {}
+        chat=msg.get('chat') or {}
+        sender=str((callback.get('from') or {}).get('id',''))
+        if not OWNER or sender!=OWNER or str(chat.get('id',''))!=OWNER or chat.get('type')!='private':
+            return
+        await self.tg('answerCallbackQuery',callback_query_id=callback['id'])
+        if callback.get('data')=='main_menu':
+            await self.handle({'chat':chat,'text':'/start'})
     async def handle(self,msg):
         chat=msg.get('chat',{}); cid=str(chat.get('id','')); s=msg.get('text','').strip()
         if chat.get('type')!='private' or not s: return
@@ -375,9 +389,10 @@ class Monitor:
         if cmd in ADD_PLATFORMS:
             self.pending_platform=ADD_PLATFORMS[cmd]
             if not arg:
-                return await self.send(cid,'➕ THÊM POST '+self.pending_platform.upper()+'\nGửi một hoặc nhiều link bài viết, mỗi link một dòng. Gửi /cancel để hủy.')
+                return await self.add_prompt(cid,self.pending_platform)
         elif cmd.startswith('/'):
             self.pending_platform=None
+        if cmd=='/add' and not arg: return await self.add_prompt(cid)
         if cmd=='/list': return await self.send(cid,self.listing())
         if cmd=='/stats':
             counts={r[0]:r[1] for r in self.db.execute('SELECT status,count(*) FROM post_links GROUP BY status')}
@@ -423,10 +438,12 @@ class Monitor:
         offset=0
         while True:
             try:
-                updates=await self.tg('getUpdates',offset=offset,timeout=25,allowed_updates=['message'])
+                updates=await self.tg('getUpdates',offset=offset,timeout=25,allowed_updates=['message','callback_query'])
                 for upd in updates:
                     offset=upd['update_id']+1
-                    try: await self.handle(upd.get('message',{}))
+                    try:
+                        if 'callback_query' in upd: await self.handle_callback(upd['callback_query'])
+                        else: await self.handle(upd.get('message',{}))
                     except Exception as exc: LOG.warning('Command: %s',type(exc).__name__)
             except Exception as exc:
                 LOG.warning('Telegram polling: %s',type(exc).__name__); await asyncio.sleep(5)
