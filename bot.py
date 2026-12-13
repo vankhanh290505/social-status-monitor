@@ -21,7 +21,7 @@ DEFAULT_INTERVAL = max(60, int(os.getenv('CHECK_INTERVAL', '60')))
 MAX_LINKS = 30
 TZ = timezone(timedelta(hours=7))
 LOG = logging.getLogger('monitor')
-HOSTS = {'facebook.com':'Facebook','www.facebook.com':'Facebook','m.facebook.com':'Facebook',
+HOSTS = {'facebook.com':'Facebook','www.facebook.com':'Facebook','m.facebook.com':'Facebook','fb.watch':'Facebook','web.facebook.com':'Facebook',
          'instagram.com':'Instagram','www.instagram.com':'Instagram',
          'threads.net':'Threads','www.threads.net':'Threads','threads.com':'Threads','www.threads.com':'Threads'}
 CANON = {'Facebook':'www.facebook.com','Instagram':'www.instagram.com','Threads':'www.threads.com'}
@@ -36,26 +36,49 @@ def normalize(raw):
     if not raw.startswith(('https://','http://')): raw='https://'+raw
     try:
         p=urlsplit(raw)
-        host=p.hostname or ''
         if p.scheme not in ('http','https') or p.username or p.password or p.port not in (None,443,80): return None
     except ValueError: return None
-    platform=HOSTS.get(host.lower())
+    platform=HOSTS.get(p.hostname or '')
     if not platform: return None
     path=p.path.strip('/')
-    if platform=='Facebook' and path.lower()=='profile.php':
-        ids=parse_qs(p.query).get('id',[])
-        if len(ids)!=1 or not re.fullmatch(r'\d{1,30}',ids[0]): return None
-        return platform,'https://'+CANON[platform]+'/profile.php?id='+ids[0],ids[0]
-    if '/' in path or not path: return None
-    user=path.lstrip('@') if platform=='Threads' else path
-    if user.lower() in RESERVED or not re.fullmatch(r'[A-Za-z0-9._]{1,100}',user): return None
-    if platform=='Threads' and not path.startswith('@'): return None
-    user=user.lower()
-    return platform,'https://'+CANON[platform]+'/'+('@' if platform=='Threads' else '')+user+'/',user
+    parts=path.split('/')
+    q=parse_qs(p.query)
+    base='https://'+CANON[platform]
+    def token(v): return bool(re.fullmatch(r'[A-Za-z0-9_-]{1,160}',v))
+    if platform=='Instagram':
+        if len(parts)==2 and parts[0] in ('p','reel','reels','tv') and token(parts[1]):
+            kind='reel' if parts[0]=='reels' else parts[0]
+            return platform,base+'/'+kind+'/'+parts[1]+'/',parts[1]
+        return None
+    if platform=='Threads':
+        if len(parts)==3 and parts[0].startswith('@') and re.fullmatch(r'@[A-Za-z0-9._]{1,100}',parts[0]) and parts[1]=='post' and token(parts[2]):
+            return platform,base+'/'+parts[0].lower()+'/post/'+parts[2],parts[2]
+        if len(parts)==2 and parts[0]=='t' and token(parts[1]):
+            return platform,base+'/t/'+parts[1],parts[1]
+        return None
+    if p.hostname=='fb.watch' and len(parts)==1 and token(parts[0]):
+        return platform,'https://fb.watch/'+parts[0]+'/', 'share:'+parts[0]
+    if parts[0]=='share' and len(parts) in (2,3) and (len(parts)==2 or parts[1] in ('p','r','v')) and token(parts[-1]):
+        return platform,base+'/'+path+'/', 'share:'+parts[-1]
+    if len(parts)==2 and parts[0]=='reel' and token(parts[1]):
+        return platform,base+'/reel/'+parts[1],parts[1]
+    if len(parts)>=2 and parts[-2] in ('posts','videos','permalink','photos') and token(parts[-1]) and all(re.fullmatch(r'[A-Za-z0-9._-]+',x) for x in parts):
+        return platform,base+'/'+path,parts[-1]
+    if len(parts)>=3 and parts[-3]=='photos' and token(parts[-1]) and all(re.fullmatch(r'[A-Za-z0-9._-]+',x) for x in parts):
+        return platform,base+'/'+path,parts[-1]
+    if path in ('story.php','permalink.php','photo.php','photo','watch','video.php'):
+        from urllib.parse import urlencode
+        key='v' if path in ('watch','video.php') else 'fbid' if path in ('photo.php','photo') else 'story_fbid'
+        values=q.get(key,[])
+        if len(values)!=1 or not token(values[0]): return None
+        params={key:values[0]}
+        if len(q.get('id',[]))==1 and token(q['id'][0]): params['id']=q['id'][0]
+        return platform,base+'/'+path+'?'+urlencode(params),values[0]
+    return None
 
-def same_profile(url, expected):
-    n=normalize(url)
-    return bool(n and n[1]==expected)
+def same_post(url, expected):
+    a,b=normalize(url),normalize(expected)
+    return bool(a and b and a[0]==b[0] and (a[1]==b[1] or (not a[2].startswith('share:') and a[2]==b[2])))
 
 def classify(platform, expected, user, final_url, code, body):
     if code in (401,403,429) or code>=500: return 'UNKNOWN',f'HTTP {code}: lỗi truy cập/giới hạn'
@@ -70,34 +93,41 @@ def classify(platform, expected, user, final_url, code, body):
     canon=(canonical.get('href','') if canonical else '') or meta('og:url')
     for tag in soup(['script','style','noscript','template']): tag.decompose()
     visible=soup.get_text(' ',strip=True)[:120000]
-    txt=' '.join((title,ogtitle,desc,visible)).casefold()
-    head=' '.join((title,ogtitle,desc)).casefold()
+    head=' '.join((title,ogtitle)).casefold()
+    short_page=(head+' '+visible.casefold()) if len(visible)<2500 else head
     login_path=any(x in urlsplit(final_url).path.lower() for x in ('/login','/accounts/login','/checkpoint','/challenge','/consent'))
-    if login_path or any(x in txt for x in ('captcha','verify you are human','confirm you are human','too many requests','please try again later','temporarily blocked','security check required','challenge required','checking your browser','xác minh bạn là người','thử lại sau')):
+    blocked=('captcha','verify you are human','confirm you are human','too many requests','please try again later','temporarily blocked','security check required','challenge required','checking your browser','xác minh bạn là người','thử lại sau')
+    if login_path or any(x in short_page for x in blocked):
         return 'UNKNOWN','Yêu cầu xác minh hoặc giới hạn truy cập'
-    if not same_profile(final_url,expected): return 'UNKNOWN','Chuyển hướng sang địa chỉ khác'
-    missing=('this page isn\'t available','this page isn’t available','this content isn\'t available','this content isn’t available','sorry, this page isn\'t available','sorry, this page isn’t available','profile not found','user not found','page not found','this profile is unavailable','trang này không khả dụng','nội dung này hiện không có','không tìm thấy trang','không tìm thấy người dùng')
-    if any(x in txt for x in missing) or code in (404,410):
-        return 'UNAVAILABLE',f'Link không khả dụng (HTTP {code}); không khẳng định tài khoản bị xóa'
-    identity=('@'+user).casefold() in head
-    canonical_ok=bool(canon and same_profile(urljoin(final_url,canon),expected))
-    generic={'facebook','instagram','threads','log in','login','đăng nhập','facebook – log in or sign up','facebook - log in or sign up'}
-    profile_title=bool(ogtitle.strip() and ogtitle.casefold().strip() not in generic and not any(x in ogtitle.casefold() for x in ('log in','sign up','đăng nhập','not available','không khả dụng','not found')))
-    if code==200 and platform in ('Instagram','Threads') and (identity or (canonical_ok and profile_title and ('follower' in desc.casefold() or 'người theo dõi' in desc.casefold()))):
-        if any(x in txt for x in ('this account is private','this profile is private','tài khoản này ở chế độ riêng tư','trang cá nhân này ở chế độ riêng tư')):
-            return 'PRIVATE','Trang cá nhân tồn tại, có dấu hiệu riêng tư'
-        return 'LIVE','Có dấu hiệu nhận dạng trang cá nhân'
-    if code==200 and platform=='Facebook' and canonical_ok and profile_title and (meta('og:type').casefold()=='profile' or bool(desc.strip() and 'log in' not in desc.casefold() and 'đăng nhập' not in desc.casefold())):
-        return 'LIVE','Có metadata nhận dạng trang cá nhân'
-    return 'UNKNOWN','Không đủ dấu hiệu nhận dạng; có thể cần đăng nhập'
+    original=normalize(expected); final=normalize(final_url)
+    share=bool(original and original[2].startswith('share:'))
+    exact=same_post(final_url,expected)
+    resolved=bool(share and final and final[0]==platform and not final[2].startswith('share:'))
+    if not exact and not resolved: return 'UNKNOWN','Chuyển hướng không xác định được bài viết'
+    generic={'facebook','instagram','threads','log in','login','đăng nhập','facebook – log in or sign up','facebook - log in or sign up','instagram photos and videos','threads • instagram'}
+    if any(x in head for x in ('log in to','login to','đăng nhập để','log in or sign up','sign in to')) or (title.casefold().strip() in generic and not ogtitle and code==200):
+        return 'UNKNOWN','Trang yêu cầu đăng nhập hoặc không đủ dữ liệu'
+    missing=("this page isn't available","this page isn’t available","this content isn't available","this content isn’t available","sorry, this page isn't available","sorry, this page isn’t available","post not found","page not found","this post is unavailable","this post was deleted","this content is no longer available","trang này không khả dụng","nội dung này hiện không có","không tìm thấy bài viết","bài viết không khả dụng")
+    if code in (404,410) or any(x in short_page for x in missing):
+        return 'UNAVAILABLE',f'Link bài viết không khả dụng (HTTP {code}); không khẳng định đã bị xóa'
+    private=('this account is private','this profile is private','this post is private','tài khoản này ở chế độ riêng tư','bài viết này ở chế độ riêng tư')
+    if any(x in short_page for x in private):
+        return 'PRIVATE','Có thông báo giới hạn quyền xem'
+    canonical_ok=bool(canon and same_post(urljoin(final_url,canon),final_url))
+    title_ok=bool(ogtitle.strip() and ogtitle.casefold().strip() not in generic and not any(x in ogtitle.casefold() for x in ('log in','sign up','đăng nhập','not available','không khả dụng','not found')))
+    media=bool(meta('og:image') or meta('og:video') or meta('og:video:url'))
+    content_ok=bool(desc.strip() and not any(x in desc.casefold() for x in ('log in or sign up','đăng nhập để','create an account')))
+    if code==200 and final and not final[2].startswith('share:') and canonical_ok and title_ok and (media or content_ok):
+        return 'LIVE','Có metadata nhận dạng bài viết công khai'
+    return 'UNKNOWN','Không đủ dấu hiệu nhận dạng bài viết; có thể cần đăng nhập'
 
 class Monitor:
     def __init__(self):
         self.db=sqlite3.connect(DB)
         self.db.row_factory=sqlite3.Row
-        self.db.executescript('''CREATE TABLE IF NOT EXISTS links(url TEXT PRIMARY KEY, platform TEXT, username TEXT, status TEXT DEFAULT 'UNKNOWN', observed TEXT DEFAULT 'UNKNOWN', reason TEXT DEFAULT '', candidate TEXT DEFAULT '', streak INTEGER DEFAULT 0, checked REAL DEFAULT 0, due REAL DEFAULT 0);
+        self.db.executescript('''CREATE TABLE IF NOT EXISTS post_links(url TEXT PRIMARY KEY, platform TEXT, username TEXT, status TEXT DEFAULT 'UNKNOWN', observed TEXT DEFAULT 'UNKNOWN', reason TEXT DEFAULT '', candidate TEXT DEFAULT '', streak INTEGER DEFAULT 0, checked REAL DEFAULT 0, due REAL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,old TEXT,new TEXT,reason TEXT,at REAL,sent INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS post_events(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT,old TEXT,new TEXT,reason TEXT,at REAL,sent INTEGER DEFAULT 0);
         ''')
         self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event()
     def setting(self,k,default):
@@ -147,7 +177,7 @@ class Monitor:
             return 'UNKNOWN','Quá nhiều chuyển hướng'
         except (aiohttp.ClientError,asyncio.TimeoutError,ValueError): return 'UNKNOWN','Lỗi mạng hoặc hết thời gian chờ'
     def record(self,url,result,reason):
-        row=self.db.execute('SELECT * FROM links WHERE url=?',(url,)).fetchone()
+        row=self.db.execute('SELECT * FROM post_links WHERE url=?',(url,)).fetchone()
         if not row: return
         now=time.time(); old=row['status']; candidate=row['candidate']; streak=row['streak']; new=old
         if result=='UNKNOWN': candidate=''; streak=0
@@ -156,12 +186,12 @@ class Monitor:
             streak=streak+1 if candidate==result else 1; candidate=result
             if streak>=2:
                 new=result; candidate=''; streak=0
-                if old!='UNKNOWN': self.db.execute('INSERT INTO events(url,old,new,reason,at) VALUES (?,?,?,?,?)',(url,old,new,reason,now))
+                if old!='UNKNOWN': self.db.execute('INSERT INTO post_events(url,old,new,reason,at) VALUES (?,?,?,?,?)',(url,old,new,reason,now))
         delay= self.interval() if not candidate else max(30,min(self.interval(),60))
-        self.db.execute('UPDATE links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,url)); self.db.commit()
+        self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,url)); self.db.commit()
     async def cycle(self,force=False):
         async with self.check_lock:
-            rows=self.db.execute('SELECT * FROM links '+('' if force else 'WHERE due<=? ')+'ORDER BY due',() if force else (time.time(),)).fetchall()
+            rows=self.db.execute('SELECT * FROM post_links '+('' if force else 'WHERE due<=? ')+'ORDER BY due',() if force else (time.time(),)).fetchall()
             for i in range(0,len(rows),3):
                 batch=rows[i:i+3]
                 results=await asyncio.gather(*(self.fetch(r) for r in batch),return_exceptions=True)
@@ -181,17 +211,17 @@ class Monitor:
         while True:
             try:
                 if OWNER:
-                    for r in self.db.execute('SELECT * FROM events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
-                        await self.send(OWNER,f'🔔 LINK ĐỔI TRẠNG THÁI\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}\nPhát hiện: {stamp(r["at"])}\n{r["reason"]}')
-                        self.db.execute('UPDATE events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
+                    for r in self.db.execute('SELECT * FROM post_events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
+                        await self.send(OWNER,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}\nPhát hiện: {stamp(r["at"])}\n{r["reason"]}')
+                        self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
             await asyncio.sleep(3)
     def listing(self):
-        rows=self.db.execute('SELECT * FROM links ORDER BY platform,url').fetchall()
-        if not rows: return 'Chưa có link. Gửi link trang cá nhân để thêm.'
+        rows=self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
+        if not rows: return 'Chưa có link. Gửi link bài viết để thêm.'
         return '\n\n'.join(f'{i}. {LABELS[r["status"]]} — {r["platform"]}\n{r["url"]}\nLần gần nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '') for i,r in enumerate(rows,1))
     def extract(self,s):
-        raw=re.findall(r'(?:(?:https?://)?(?:www\.|m\.)?(?:facebook\.com|instagram\.com|threads\.(?:net|com))/[^\s<>]+)',s,re.I)
+        raw=re.findall(r'(?<![\w.@/-])(?:(?:https?://)?(?:www\.|m\.|web\.)?(?:facebook\.com|instagram\.com|threads\.(?:net|com)|fb\.watch)/[^\s<>]+)',s,re.I)
         return list(dict.fromkeys(n for x in raw if (n:=normalize(x))))
     async def handle(self,msg):
         chat=msg.get('chat',{}); cid=str(chat.get('id','')); s=msg.get('text','').strip()
@@ -202,17 +232,17 @@ class Monitor:
             return
         if cid!=OWNER: return
         if cmd in ('/start','/help'):
-            return await self.send(cid,'SOCIAL STATUS MONITOR\nGửi link trang cá nhân hoặc /add + link để thêm.\n/list — danh sách\n/check — kiểm tra ngay\n/remove + link — xóa\n/interval 60 — đặt chu kỳ (60–3600 giây)\n/history — lịch sử\n/pause — dừng\n/resume — tiếp tục\n/stats — thống kê\nChỉ báo thay đổi sau 2 lần xác minh. DIE nghĩa là link không khả dụng, không khẳng định tài khoản bị xóa.')
+            return await self.send(cid,'SOCIAL POST MONITOR\nGửi link bài viết hoặc /add + link để thêm.\n/list — danh sách\n/check — kiểm tra ngay\n/remove + link — xóa\n/interval 60 — đặt chu kỳ (60–3600 giây)\n/history — lịch sử\n/pause — dừng\n/resume — tiếp tục\n/stats — thống kê\nChỉ báo thay đổi sau 2 lần xác minh. DIE nghĩa là link không khả dụng, không khẳng định bài viết bị xóa.')
         if cmd=='/list': return await self.send(cid,self.listing())
         if cmd=='/stats':
-            counts={r[0]:r[1] for r in self.db.execute('SELECT status,count(*) FROM links GROUP BY status')}
+            counts={r[0]:r[1] for r in self.db.execute('SELECT status,count(*) FROM post_links GROUP BY status')}
             return await self.send(cid,'Tổng: '+str(sum(counts.values()))+'\n'+'\n'.join(f'{v}: {counts.get(k,0)}' for k,v in LABELS.items())+f'\nChu kỳ: {self.interval()} giây\n'+('Tạm dừng' if self.setting('paused','0')=='1' else 'Đang theo dõi'))
         if cmd=='/history':
-            rows=self.db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 20').fetchall()
+            rows=self.db.execute('SELECT * FROM post_events ORDER BY id DESC LIMIT 20').fetchall()
             return await self.send(cid,'\n\n'.join(f'{stamp(r["at"])}\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}' for r in rows) or 'Chưa có thay đổi.')
         if cmd=='/interval':
             if not arg.isdigit() or not 60<=int(arg)<=3600: return await self.send(cid,'Ví dụ: /interval 120 (60–3600 giây).')
-            self.put('interval',int(arg)); self.db.execute('UPDATE links SET due=? WHERE candidate=""',(time.time()+int(arg),)); self.db.commit(); self.wake.set()
+            self.put('interval',int(arg)); self.db.execute('UPDATE post_links SET due=? WHERE candidate=""',(time.time()+int(arg),)); self.db.commit(); self.wake.set()
             return await self.send(cid,'Đã đặt chu kỳ '+arg+' giây.')
         if cmd in ('/pause','/resume'):
             self.put('paused','1' if cmd=='/pause' else '0'); self.wake.set()
@@ -228,14 +258,14 @@ class Monitor:
             self.manual_task=asyncio.create_task(manual()); return
         if cmd=='/remove':
             n=0
-            for _,url,_ in self.extract(arg): n+=self.db.execute('DELETE FROM links WHERE url=?',(url,)).rowcount
+            for _,url,_ in self.extract(arg): n+=self.db.execute('DELETE FROM post_links WHERE url=?',(url,)).rowcount
             self.db.commit(); return await self.send(cid,f'Đã xóa {n} link. Cú pháp: /remove https://...')
         links=self.extract(arg if cmd=='/add' else s)
-        if not links: return await self.send(cid,'Gửi link trang cá nhân Facebook, Instagram hoặc Threads. Không hỗ trợ link bài viết/link share.')
-        n=0; total=self.db.execute('SELECT count(*) FROM links').fetchone()[0]
+        if not links: return await self.send(cid,'Gửi link bài viết Facebook, Instagram hoặc Threads. Hỗ trợ post, reel, video và link share Facebook.')
+        n=0; total=self.db.execute('SELECT count(*) FROM post_links').fetchone()[0]
         for platform,url,user in links:
             if total+n>=MAX_LINKS: break
-            n+=self.db.execute('INSERT OR IGNORE INTO links(url,platform,username) VALUES (?,?,?)',(url,platform,user)).rowcount
+            n+=self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username) VALUES (?,?,?)',(url,platform,user)).rowcount
         self.db.commit(); self.wake.set(); await self.send(cid,f'Đã thêm {n} link mới. Tổng {total+n}/{MAX_LINKS}. Dùng /list để xem trạng thái.')
     async def polling(self):
         offset=0
