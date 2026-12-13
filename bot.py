@@ -180,7 +180,12 @@ class Monitor:
             self.db.execute("ALTER TABLE post_links ADD COLUMN note TEXT NOT NULL DEFAULT ''")
         if 'note' not in {row[1] for row in self.db.execute('PRAGMA table_info(post_events)')}:
             self.db.execute("ALTER TABLE post_events ADD COLUMN note TEXT NOT NULL DEFAULT ''")
-        self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=asyncio.Lock(); self.pending_platform=None; self.pending_links=[]
+        for table in ('post_links','post_events'):
+            cols={row[1] for row in self.db.execute('PRAGMA table_info('+table+')')}
+            for col in ('deal_owner','remarks'):
+                if col not in cols:
+                    self.db.execute('ALTER TABLE '+table+' ADD COLUMN '+col+" TEXT NOT NULL DEFAULT ''")
+        self.db.commit(); self.cooldown={}; self.next_request=0.; self.check_lock=asyncio.Lock(); self.wake=asyncio.Event(); self.browser=None; self.browser_lock=asyncio.Lock(); self.pending_platform=None; self.pending_links=[]; self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
     def setting(self,k,default):
         row=self.db.execute('SELECT value FROM settings WHERE key=?',(k,)).fetchone(); return row[0] if row else default
     def put(self,k,v):
@@ -310,7 +315,7 @@ class Monitor:
             streak=streak+1 if candidate==result else 1; candidate=result
             if streak>=2:
                 new=result; candidate=''; streak=0
-                if old!='UNKNOWN': self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note) VALUES (?,?,?,?,?,?)',(url,old,new,reason,now,row['note']))
+                if old!='UNKNOWN': self.db.execute('INSERT INTO post_events(url,old,new,reason,at,note,deal_owner,remarks) VALUES (?,?,?,?,?,?,?,?)',(url,old,new,reason,now,row['note'],row['deal_owner'],row['remarks']))
         delay= self.interval() if not candidate else max(15,min(self.interval(),60))
         self.db.execute('UPDATE post_links SET status=?,observed=?,reason=?,candidate=?,streak=?,checked=?,due=? WHERE url=?',(new,result,reason,candidate,streak,now,now+delay,url)); self.db.commit()
     async def cycle(self,force=False):
@@ -336,7 +341,7 @@ class Monitor:
             try:
                 if OWNER:
                     for r in self.db.execute('SELECT * FROM post_events WHERE sent=0 ORDER BY id LIMIT 20').fetchall():
-                        await self.send(OWNER,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\nTên: {r["note"] or "Chưa đặt tên"}\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}\nPhát hiện: {stamp(r["at"])}\n{r["reason"]}')
+                        await self.send(OWNER,f'🔔 BÀI VIẾT ĐỔI TRẠNG THÁI\n━━━━━━━━━━━━━━━━━━\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {LABELS[r["old"]]} → {LABELS[r["new"]]}\n⏰ Time: {stamp(r["at"])}\n{r["reason"]}')
                         self.db.execute('UPDATE post_events SET sent=1 WHERE id=?',(r['id'],)); self.db.commit()
             except Exception as exc: LOG.warning('Outbox: %s',type(exc).__name__)
             await asyncio.sleep(3)
@@ -346,7 +351,7 @@ class Monitor:
         else:
             rows=self.db.execute('SELECT * FROM post_links ORDER BY platform,url').fetchall()
         if not rows: return 'Chưa có bài viết '+(platform or 'nào')+' trong danh sách.'
-        return '\n\n'.join(f'{i}. {LABELS[r["status"]]} — {r["platform"]}\nTên: {r["note"] or "Chưa đặt tên"}\n{r["url"]}\nLần gần nhất: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '') for i,r in enumerate(rows,1))
+        return '\n\n'.join(f'{i}. {r["platform"]}\n🔗 Link: {r["url"]}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n📊 Trạng thái: {LABELS[r["status"]]}\n⏰ Time: {stamp(r["checked"]) if r["checked"] else "Chưa kiểm tra"}\nQuan sát: {LABELS[r["observed"]]} — {r["reason"]}' + (' (đang xác minh)' if r['candidate'] else '') for i,r in enumerate(rows,1))
     def extract(self,s):
         raw=re.findall(r'(?<![\w.@/-])(?:(?:https?://)?(?:www\.|m\.|web\.)?(?:facebook\.com|instagram\.com|threads\.(?:net|com)|fb\.watch)/[^\s<>]+)',s,re.I)
         return list(dict.fromkeys(n for x in raw if (n:=normalize(x))))
@@ -357,23 +362,39 @@ class Monitor:
     def back_menu(self):
         return {'inline_keyboard':[[{'text':'🔙 Menu chính','callback_data':'main_menu'}]]}
     async def note_prompt(self,cid,received,skipped=0):
-        summary=html.escape(received)
-        msg='<b>✅ Đã nhận:</b> '+summary
+        self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
+        msg='<b>✅ Đã nhận:</b> '+html.escape(received)
         if skipped: msg+=f'\nĐã bỏ qua {skipped} link khác nền tảng.'
-        msg+='\n\n👤 Vui lòng nhập <b>TÊN kèm GHI CHÚ</b> (gộp chung một dòng).\nVí dụ: <i>Nguyễn Văn A - Bài viết 1</i>'
-        if len(self.pending_links)>1: msg+='\n\nTên và ghi chú này sẽ dùng chung cho các link vừa gửi.'
+        msg+='\n\n👤 Vui lòng nhập <b>TÊN</b>.\nVí dụ: <i>Nguyễn Văn A</i>'
+        if len(self.pending_links)>1: msg+='\n\nThông tin nhập sẽ dùng chung cho các link vừa gửi.'
         await self.send(cid,msg,reply_markup=self.back_menu(),parse_mode='HTML')
-    async def save_pending(self,cid,note):
-        if '\n' in note or '\r' in note or len(note)>200 or self.extract(note):
-            return await self.send(cid,'Vui lòng nhập tên kèm ghi chú bằng một dòng, tối đa 200 ký tự, không phải link.',reply_markup=self.back_menu())
+    async def save_pending(self,cid,value):
+        if '\n' in value or '\r' in value or len(value)>200 or self.extract(value):
+            return await self.send(cid,'Vui lòng nhập thông tin bằng một dòng, tối đa 200 ký tự, không phải link.',reply_markup=self.back_menu())
+        if self.pending_step=='name':
+            self.pending_name=value; self.pending_step='deal_owner'
+            return await self.send(cid,'🤝 Vui lòng nhập <b>KÈO CỦA</b>.\n\n<i>Nhập 0 nếu không có.</i>',reply_markup=self.back_menu(),parse_mode='HTML')
+        if self.pending_step=='deal_owner':
+            self.pending_deal_owner='' if value=='0' else value
+            self.pending_step='remarks'
+            return await self.send(cid,'📝 Vui lòng nhập <b>GHI CHÚ</b>.\n\n<i>Nhập 0 nếu không có ghi chú.</i>',reply_markup=self.back_menu(),parse_mode='HTML')
+        remarks='' if value=='0' else value
+        name=self.pending_name; deal_owner=self.pending_deal_owner
         total=self.db.execute('SELECT count(*) FROM post_links').fetchone()[0]
-        added=0
+        added=[]
         with self.db:
             for platform,url,user in self.pending_links:
-                if total+added>=MAX_LINKS: break
-                added+=self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username,note) VALUES (?,?,?,?)',(url,platform,user,note)).rowcount
-        self.pending_links=[]; self.pending_platform=None; self.wake.set()
-        await self.send(cid,f'✅ Đã thêm {added} post mới.\n👤 Tên: {note}\nTổng: {total+added}/{MAX_LINKS}.\n'+('Bot sẽ tự động kiểm tra trạng thái.' if added else 'Không có link mới hoặc đã đạt giới hạn.'),reply_markup=self.back_menu())
+                if total+len(added)>=MAX_LINKS: break
+                if self.db.execute('INSERT OR IGNORE INTO post_links(url,platform,username,note,deal_owner,remarks) VALUES (?,?,?,?,?,?)',(url,platform,user,name,deal_owner,remarks)).rowcount:
+                    added.append((platform,url))
+        self.pending_links=[]; self.pending_platform=None; self.pending_name=''; self.pending_deal_owner=''; self.pending_step='name'
+        if not added:
+            return await self.send(cid,'Không có link mới hoặc đã đạt giới hạn.',reply_markup=self.back_menu())
+        self.wake.set()
+        heading='✅ ĐÃ THÊM POST THÀNH CÔNG\n━━━━━━━━━━━━━━━━━━'
+        for platform,url in added:
+            msg=f'{heading}\n🔗 Link: {url}\n🌐 Nền tảng: {platform}\n👤 Tên: {name}\n🤝 Kèo của: {deal_owner or "Không có"}\n📝 Ghi chú: {remarks or "Không có"}\n📊 Trạng thái: ⚪ CHỜ KIỂM TRA\n⏰ Time: {stamp()} (lúc thêm)\n🔔 Đã thêm vào danh sách theo dõi.'
+            await self.send(cid,msg,reply_markup=self.back_menu())
     async def handle_callback(self,callback):
         msg=callback.get('message') or {}
         chat=msg.get('chat') or {}
@@ -425,7 +446,7 @@ class Monitor:
             return await self.send(cid,'Tổng: '+str(sum(counts.values()))+'\n'+'\n'.join(f'{v}: {counts.get(k,0)}' for k,v in LABELS.items())+f'\nChu kỳ: {self.interval()} giây\n'+('Tạm dừng' if self.setting('paused','0')=='1' else 'Đang theo dõi'))
         if cmd=='/history':
             rows=self.db.execute('SELECT * FROM post_events ORDER BY id DESC LIMIT 20').fetchall()
-            return await self.send(cid,'\n\n'.join(f'{stamp(r["at"])}\nTên: {r["note"] or "Chưa đặt tên"}\n{r["url"]}\n{LABELS[r["old"]]} → {LABELS[r["new"]]}' for r in rows) or 'Chưa có thay đổi.')
+            return await self.send(cid,'\n\n'.join(f'⏰ Time: {stamp(r["at"])}\n👤 Tên: {r["note"] or "Chưa đặt tên"}\n🤝 Kèo của: {r["deal_owner"] or "Không có"}\n📝 Ghi chú: {r["remarks"] or "Không có"}\n{r["url"]}\n📊 Trạng thái: {LABELS[r["old"]]} → {LABELS[r["new"]]}' for r in rows) or 'Chưa có thay đổi.')
         if cmd=='/interval':
             if not arg.isdigit() or not 15<=int(arg)<=3600: return await self.send(cid,'Ví dụ: /interval 15 (15–3600 giây).')
             self.put('interval',int(arg)); self.db.execute('UPDATE post_links SET due=? WHERE candidate=""',(time.time()+int(arg),)); self.db.commit(); self.wake.set()
